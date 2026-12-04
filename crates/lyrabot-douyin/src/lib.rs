@@ -209,12 +209,14 @@ impl Douyin {
         let res = self.client.content(json!({"action": "verification_submit", "job_id": job_id, "code": code})).await;
         drop(code);
         let mut finished = false;
+        let mut retention = None;
         let text = match res {
             Ok(v) if v["verification_submitted"] == true => {
                 let last = self.follow_job(&job_id, Duration::from_secs(20)).await.unwrap_or(v);
                 match last["state"].as_str() {
                     Some("published") => {
                         finished = true;
+                        retention = Some(self.after_published(&last));
                         "验证码验证后，平台已确认提交发布。后续审核状态以抖音为准。"
                     }
                     Some("needs_attention" | "unavailable" | "page_error") => "短信验证未通过或页面已失效；未重新上传、未再次点击发布。请查询原任务后再处理。",
@@ -234,7 +236,40 @@ impl Douyin {
                 }
             }
         }
-        Outcome { user_notice: Some(text.into()), persona_note: Some(format!("〔抖音短信验证（任务 {job_id}）：{text}〕")) }
+        let note = match retention {
+            Some(r) => format!("〔抖音短信验证（任务 {job_id}）：{text}收尾：{r}〕"),
+            None => format!("〔抖音短信验证（任务 {job_id}）：{text}〕"),
+        };
+        Outcome { user_notice: Some(text.into()), persona_note: Some(note) }
+    }
+
+    /// 发布确认后的本机收尾：删除制作目录里该期的封面成品（属 lyrabot 用户，抖音服务无权删除），
+    /// 并汇总服务端收尾结果。返回给主对话角色的说明，明确不再需要任何人手动清理。
+    fn after_published(&self, last: &Value) -> String {
+        let retention = last.pointer("/job/retention");
+        let service = match retention.and_then(|r| r["state"].as_str()) {
+            Some("done") => match retention.and_then(|r| r["covers_kept_for"].as_array()).filter(|a| !a.is_empty()) {
+                Some(kept) => {
+                    let names: Vec<&str> = kept.iter().filter_map(Value::as_str).collect();
+                    format!("服务已归档清单、删除原片；该期封面仍被 {} 的配对引用，暂时保留", names.join("、"))
+                }
+                None => "服务已归档清单、删除原片和该期封面".to_owned(),
+            },
+            Some("failed") => retention.and_then(|r| r["message"].as_str()).unwrap_or("服务自动收尾未完成，请人工核对").to_owned(),
+            _ => "服务没有回报收尾结果，请让运维专员按保留策略核对".to_owned(),
+        };
+        let local = match last.pointer("/job/release_id").and_then(Value::as_str).filter(|r| sanitize::is_release_id(r)) {
+            Some(release) => match remove_saved_covers(&self.saved_root, release) {
+                Ok(true) => "制作目录里该期的封面成品已删除".to_owned(),
+                Ok(false) => "制作目录里没有该期的封面成品".to_owned(),
+                Err(e) => {
+                    tracing::warn!(error = %e, release, "删除制作目录中的封面成品失败");
+                    "制作目录里该期的封面成品没删掉，请让运维专员核对".to_owned()
+                }
+            },
+            None => "没拿到作品编号，制作目录未清理".to_owned(),
+        };
+        format!("{service}；{local}。预览小图由媒体清理在 24 小时后回收（仍待发送的会保留），不要再让专员手动删除任何发布相关文件。")
     }
 
     /// 跟进任务直到离开 in_progress 或超时；返回最后一次查询结果。
@@ -283,11 +318,22 @@ impl Douyin {
                 Ok(_) => format!("〔抖音发布：计划 {token} 已提交（任务 {job}），平台要求短信验证，程序已请求发码。请提醒对方直接回复六位验证码。平台说明：{msg}〕"),
                 Err(e) => format!("〔抖音发布：任务 {job} 需要短信验证，但请求发码失败：{e}〕"),
             },
-            "published" => format!("〔抖音发布：计划 {token} 已确认提交发布（任务 {job}）。后续审核以抖音为准。平台说明：{msg}〕"),
+            "published" => format!("〔抖音发布：计划 {token} 已确认提交发布（任务 {job}）。后续审核以抖音为准。平台说明：{msg}。收尾：{}〕", self.after_published(&last)),
             "in_progress" => format!("〔抖音发布：任务 {job} 仍在进行中（已跟进 3 分钟）。对方问起时让创作专员查询该任务。平台说明：{msg}〕"),
             _ => format!("〔抖音发布：计划 {token} 当前状态 {state}（任务 {job}）。平台说明：{msg}。不要自动重试，需要时让创作专员按恢复指引处理。〕"),
         };
         Outcome { user_notice: None, persona_note: Some(note) }
+    }
+}
+
+/// 删除 `saved_root/<release>/`；不存在返回 false。不跟随符号链接，编号须先经 `is_release_id` 校验。
+fn remove_saved_covers(saved_root: &std::path::Path, release: &str) -> std::io::Result<bool> {
+    let dir = saved_root.join(release);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(m) if !m.is_dir() => Err(std::io::Error::other("该期路径不是目录")),
+        Ok(_) => std::fs::remove_dir_all(&dir).map(|()| true),
     }
 }
 
@@ -315,8 +361,8 @@ impl Drop for RequestingGuard<'_> {
 mod tests {
     use super::*;
 
-    fn dy() -> (Arc<Douyin>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("lyrabot-dy-lib-{}", std::process::id()));
+    fn dy(tag: &str) -> (Arc<Douyin>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lyrabot-dy-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let d = Douyin::new(&lyrabot_config::DouyinConfig { socket: dir.join("no.sock"), saved_covers_dir: dir.join("saved"), cache_dir: dir.join("cache") });
         (d, dir)
@@ -324,7 +370,7 @@ mod tests {
 
     #[test]
     fn intercept_rules() {
-        let (d, dir) = dy();
+        let (d, dir) = dy("intercept");
         assert!(matches!(d.intercept("晚上吃什么", &[]), Intercept::Pass));
         // 没有发码窗口时，六位数字照常交给主对话角色
         assert!(matches!(d.intercept("123456", &[]), Intercept::Pass));
@@ -347,8 +393,31 @@ mod tests {
     }
 
     #[test]
+    fn published_cleans_saved_covers_and_reports_retention() {
+        let (d, dir) = dy("published");
+        let ep = d.saved_root.join("ep07");
+        std::fs::create_dir_all(&ep).unwrap();
+        std::fs::write(ep.join("ep07_4x3.png"), b"x").unwrap();
+        let note = d.after_published(&json!({"state": "published", "job": {"release_id": "ep07", "retention": {"state": "done", "covers_kept_for": []}}}));
+        assert!(!ep.exists(), "发布确认后制作目录里该期的封面成品应删除");
+        assert!(note.contains("删除原片和该期封面") && note.contains("不要再让专员手动删除"), "{note}");
+
+        // 服务端收尾失败与被引用保留都要如实转告
+        let note = d.after_published(&json!({"job": {"release_id": "ep07", "retention": {"state": "failed", "message": "自动收尾未完成（发布清单目录已存在，不覆盖）"}}}));
+        assert!(note.contains("发布清单目录已存在"), "{note}");
+        let note = d.after_published(&json!({"job": {"release_id": "ep07", "retention": {"state": "done", "covers_kept_for": ["ep08"]}}}));
+        assert!(note.contains("ep08") && note.contains("暂时保留"), "{note}");
+
+        // 非法编号不拼路径，制作目录根本身不受影响
+        std::fs::write(d.saved_root.join("keep.txt"), b"x").unwrap();
+        let note = d.after_published(&json!({"job": {"release_id": "../saved"}}));
+        assert!(note.contains("没拿到作品编号") && d.saved_root.join("keep.txt").exists(), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inbound_image_registry() {
-        let (d, lib_dir) = dy();
+        let (d, lib_dir) = dy("images");
         let dir = std::env::temp_dir().join(format!("lyrabot-dy-img-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.jpg");

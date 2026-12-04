@@ -21,12 +21,17 @@
 
 只为 `releases/` 中待发布的期号制作封面；期号不在待发布列表里（例如已经发布过）时先向本人确认，不要先做。
 
-某期发布回执为 `published` 后：
+某期发布回执为 `published` 后，程序自动收尾，**任何人都不再手动删除发布相关文件**（2026-12-05 起）：
 
-1. 用任务与作品编号确认 `content-jobs/` 中有该期 `published` 回执，再核对清单中的 `video_sha256` 与原片计算值一致后，把 `releases/<期号>/manifest.json` 移入 `published-records/<期号>/`（`douyin-runner:lyrabot-douyin`，0600），删除原片和空的作品目录。
-2. 删除这一期的全部封面：`covers/<期号>/` 与 `/var/lib/lyrabot/workspace/starlibrary_covers/<期号>/`。删除前确认没有其他待发布作品的配对引用了这一期的单图（`cover_pair` 可跨期引用，源图缺失会让对方的封面失效）；有引用时先保留被引用的单图。`/var/lib/lyrabot/media/douyin/` 中的预览小图不手动删，由媒体清理在 24 小时后回收（仍待投递的会被保留）。
-3. 保留 `content-jobs/`、`content-plans/` 中的任务与计划记录（防重依据，含作废计划的记录），以及 `starlibrary_covers/` 根目录的 `templates/`、`cover_template.py` 与 `README.md`；下一期用模板重新制作封面。
-4. 结果未知的提交（`needs_attention` 且 `commit_attempted`）在人工核实前不清理。
+1. 抖音服务在发布任务记为 `published` 后立即重新计算原片哈希，与清单和发布计划一致时，把 `releases/<期号>/manifest.json` 移入 `published-records/<期号>/`（`douyin-runner:lyrabot-douyin`，目录 0700），删除原片和空的作品目录；清单目录已存在或哈希不符时不动原片。
+2. 同时删除封面库 `covers/<期号>/`。其他作品的配对仍引用这一期的单图（`cover_pair` 可跨期引用）或配对清单读不出时，整期封面保留并在任务的 `retention.covers_kept_for` 里列出引用方。收尾结果写在任务的 `retention` 字段（`done` 或带原因的 `failed`）；失败只供人工核对，不改变已发布状态。
+3. LyraBot 收到发布成功回执后删除本机制作目录 `/var/lib/lyrabot/workspace/starlibrary_covers/<期号>/`，并把服务端与本机的收尾结果一起告诉主对话角色。
+4. `/var/lib/lyrabot/media/douyin/` 中的预览小图不手动删，由媒体清理在 24 小时后回收（仍待投递的会被保留）。2026-12-04 第六期曾因专员提前手删预览图，导致暂存待发的消息补发时报“文件没发出去”。
+5. 保留 `content-jobs/`、`content-plans/` 中的任务与计划记录（防重依据，含作废计划的记录），以及 `starlibrary_covers/` 根目录的 `templates/`、`cover_template.py` 与 `README.md`；下一期用模板重新制作封面。
+6. 结果未知的提交（`needs_attention` 且 `commit_attempted`）不会触发自动收尾，在人工核实前不清理。
+7. 自动收尾上线前已发布、或收尾 `failed` 的作品，由运维专员按第 1、2 条核对后人工补做。
+
+回归测试：`ops/douyin/test_retention.py`（在 `ops/douyin` 下运行 `python -m unittest test_retention`，需要 Pillow）。
 
 按此清理后，封面库（`cover_library`）里只剩待发布作品的封面。`cover_reuse` 可把库中仍在的封面重新绑定到目标作品（目标 `release_id`、来源 `from_release_id`），跨期不能直接套用源封面 ID，复用不触发上传或发布。
 

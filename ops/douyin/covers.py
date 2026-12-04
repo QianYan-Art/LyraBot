@@ -583,6 +583,43 @@ class CoverStore:
         return {"covers": result, "total": len(ordered),
                 "next_offset": next_offset if next_offset < len(ordered) else None}
 
+    def referencing_releases(self, release_id: str) -> list[str]:
+        """其他作品的配对封面中引用了该期单图的作品编号；清单读不出时按“有引用”保守处理。"""
+        release_id = validate_release_id(release_id)
+        if not os.path.lexists(self.covers_dir):
+            return []
+        _assert_private_directory(self.covers_dir)
+        found = set()
+        for release_dir in self.covers_dir.iterdir():
+            if release_dir.name == release_id or not release_dir.is_dir() or release_dir.is_symlink():
+                continue
+            # 新布局在 pairs/ 下，旧扁平布局直接位于期号目录下
+            for manifest_path in (*release_dir.glob(f"pairs/*/{_MANIFEST_NAME}"), *release_dir.glob(f"*/{_MANIFEST_NAME}")):
+                try:
+                    references = json.loads(manifest_path.read_text(encoding="utf-8")).get("references")
+                except (OSError, ValueError, AttributeError):
+                    found.add(release_dir.name)
+                    continue
+                if isinstance(references, dict) and references.get("release_id") == release_id:
+                    found.add(release_dir.name)
+        return sorted(found)
+
+    def remove_release(self, release_id: str) -> list[str]:
+        """删除该期全部封面并返回空列表；仍被其他作品配对引用时整期保留，返回引用方。"""
+        release_id = validate_release_id(release_id)
+        target = self.covers_dir / release_id
+        if not os.path.lexists(target):
+            return []
+        referenced_by = self.referencing_releases(release_id)
+        if referenced_by:
+            return referenced_by
+        _assert_private_directory(target)
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            raise CoverError("删除已发布作品的封面失败") from exc
+        return []
+
     def reuse(self, release_id: str, from_release_id: str, cover_id: str) -> dict[str, object]:
         """校验已入库封面，再绑定到目标作品，不沿用源作品身份。"""
         source = self.load(from_release_id, cover_id)

@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from releases import ReleaseError, ReleaseStore
-from covers import CoverStore
+from covers import CoverError, CoverStore
 from editor import apply_cover, apply_settings, validate_settings, verify_cover, verify_settings
 
 LOGGER = logging.getLogger("douyin_content")
@@ -335,6 +335,8 @@ class ContentManager:
         if job.get("state") == "editor_ready" and self.editor_lease_remaining() <= 0:
             self.invalidate_editor()
         public = {key: job[key] for key in ("job_id", "action", "release_id", "state", "phase", "updated_at", "message")}
+        if "retention" in job:
+            public["retention"] = job["retention"]
         # 网页诊断快照保留在私有账本；公开状态不夹带任意页面文本，避免严格脱敏拒绝整包。
         extra = {}
         state = job["state"]
@@ -1535,6 +1537,23 @@ class ContentManager:
         self._save_job(job)
         if waiter is not None:
             await self._close_verification_waiter(waiter)
+        await self._finalize_published(job, plan)
+
+    async def _finalize_published(self, job, plan):
+        """发布确认后按保留策略收尾：归档清单、删除原片与该期封面。
+        失败只记录在任务上供人工核对，不改变已发布状态，也不触发重试。"""
+        release_id = plan["release_id"]
+        try:
+            await asyncio.to_thread(self.store.archive_published, release_id, plan["video_sha256"])
+            kept_for = await asyncio.to_thread(self.covers.remove_release, release_id)
+        except (ReleaseError, CoverError, OSError) as exc:
+            LOGGER.warning("已发布作品自动收尾失败：%s", exc)
+            # 系统错误文本常带本地路径，会让 LyraBot 的响应净化整包拒收，只回传自定义原因
+            reason = "文件操作失败" if isinstance(exc, OSError) else str(exc)
+            job["retention"] = {"state": "failed", "message": f"自动收尾未完成（{reason}），请人工按保留策略核对，不要重复发布。"}
+        else:
+            job["retention"] = {"state": "done", "covers_kept_for": kept_for}
+        self._save_job(job)
 
     async def _video_source(self, page, *, activate=False):
         if not _safe_editor_url(page.url):

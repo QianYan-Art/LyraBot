@@ -278,6 +278,27 @@ class ReleaseStore:
             raise ReleaseError("作品目录不存在")
         return _load_package(self.releases_dir / release_id, release_id)
 
+    def archive_published(self, release_id: str, video_sha256: str) -> None:
+        """发布确认后归档：重新核对原片哈希，清单移入 published-records/，再删除原片与作品目录。"""
+        release = self.load(release_id)
+        if release["video_sha256"] != video_sha256:
+            raise ReleaseError("原片与发布计划不一致，不归档")
+        release_id = str(release["release_id"])
+        records = self.data_dir / "published-records"
+        if not assert_safe_directory(records, allow_missing=True):
+            os.mkdir(records, 0o700)
+        target = records / release_id
+        if os.path.lexists(target):
+            raise ReleaseError("发布清单目录已存在，不覆盖")
+        source = self.releases_dir / release_id
+        try:
+            os.mkdir(target, 0o700)
+            os.replace(source / "manifest.json", target / "manifest.json")
+            os.unlink(source / "video.mp4")
+            os.rmdir(source)
+        except OSError as exc:
+            raise ReleaseError("归档已发布作品失败") from exc
+
     def load_metadata(self, release_id: str) -> dict[str, object]:
         """仅供已存封面校验；发布记录不能代替可上传的完整作品包。"""
         release_id = validate_release_id(release_id)
