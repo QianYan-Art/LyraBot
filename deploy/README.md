@@ -11,7 +11,7 @@
 | `/var/lib/lyrabot/` | 运行用户家目录；数据库（`lyrabot.db`）、记忆、表情包、媒体、工作目录、制作目录 `workspace/starlibrary_covers` | lyrabot |
 | `/etc/systemd/system/lyrabot.service` | `lyrabot --qq`，User=lyrabot，`Type=notify` + `WatchdogSec=60`，Restart=always，日志进 journald | root |
 | `/etc/sudoers.d/lyrabot` | `lyrabot ALL=(ALL) NOPASSWD: ALL` | root 440 |
-| `/usr/local/bin/rtk` | RTK 1.2.0（官方 x86_64 musl 包；升级方法见下文“升级 RTK”，升级时临时保留的 `rtk.prev` 验证后可删） | root |
+| `/usr/local/bin/rtk` | RTK 1.3.0（官方 x86_64 musl 包；升级方法见下文“升级 RTK”，升级时临时保留的 `rtk.prev` 验证后可删） | root |
 | `/opt/lyrabot-douyin`、`/var/lib/lyrabot-douyin`、`/run/lyrabot-douyin/login.sock` | 抖音服务（`lyrabot-douyin.service`，运行用户 douyin-runner，源码同步在本仓库 `ops/douyin/`） | douyin-runner |
 | `/etc/lyrabot-douyin.env` | `DOUYIN_ALLOWED_UID`（运行用户 lyrabot 的实际 UID，现网为 997）、`DOUYIN_GATEWAY_UNIT=lyrabot.service`、`DOUYIN_EXPECTED_ACCOUNT` | root 600 |
 | `/etc/systemd/system/egress-shaping.service` | 整机公网出口整形（本仓库 `deploy/egress-shaping.service`）：eth0 根 qdisc 为 CAKE 2.7 Mbit，开机自启 | root |

@@ -85,6 +85,8 @@ fn too_large(bytes: u64) -> SendError {
 
 impl Api {
     pub fn new(cfg: QqConfig) -> Self {
+        // rustls 0.23.48 起因 ring 不支持后量子密钥交换而标记弃用；换 aws-lc-rs 要在交叉编译中多编一套 C 库，暂不值得
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))

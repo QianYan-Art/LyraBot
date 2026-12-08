@@ -107,5 +107,7 @@ pub fn build(cfg: &lyrabot_config::ProviderConfig) -> Result<Arc<dyn Provider>> 
 
 /// 安装进程级 TLS 加密后端（ring）。重复调用无害。
 pub fn install_crypto() {
+    // rustls 0.23.48 起因 ring 不支持后量子密钥交换而标记弃用；换 aws-lc-rs 要在交叉编译中多编一套 C 库，暂不值得
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
