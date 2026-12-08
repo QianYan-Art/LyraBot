@@ -80,6 +80,11 @@ impl Persona {
         Timestamp::from_millisecond(ms).map(|t| t.to_zoned(self.tz.clone()).strftime("%m-%d %H:%M").to_string()).unwrap_or_default()
     }
 
+    /// 按人设时区给出毫秒时间戳所在的日期（`2026-12-07`），供学习与记忆整理标注日期。
+    pub fn date_label(&self, ms: i64) -> String {
+        Timestamp::from_millisecond(ms).map(|t| t.to_zoned(self.tz.clone()).strftime("%Y-%m-%d").to_string()).unwrap_or_default()
+    }
+
     pub fn user_name(&self) -> &str {
         &self.user_name
     }

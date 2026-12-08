@@ -50,9 +50,17 @@ impl Recall {
     }
 }
 
+/// 记录时间：今年的只写月日，往年的（归档可能早于一年）带上年份，避免把去年的事当成今年。
 fn when(ms: i64) -> String {
+    when_at(ms, jiff::Timestamp::now())
+}
+
+fn when_at(ms: i64, now: jiff::Timestamp) -> String {
     let tz = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap_or(jiff::tz::TimeZone::fixed(jiff::tz::offset(8)));
-    jiff::Timestamp::from_millisecond(ms).map(|t| t.to_zoned(tz).strftime("%m-%d %H:%M").to_string()).unwrap_or_default()
+    let Ok(t) = jiff::Timestamp::from_millisecond(ms) else { return String::new() };
+    let t = t.to_zoned(tz.clone());
+    let fmt = if t.year() == now.to_zoned(tz).year() { "%m-%d %H:%M" } else { "%Y-%m-%d %H:%M" };
+    t.strftime(fmt).to_string()
 }
 
 /// 命中处前后各取一段，长文本不整条返回。
@@ -166,5 +174,15 @@ mod tests {
         let recent = render_recent(&[hit(2, "assistant", "后说的"), hit(2, "user", "先说的")]);
         assert!(recent.find("先说的").unwrap() < recent.find("后说的").unwrap(), "按时间正序");
         assert!(render_recent(&[]).contains("没有可翻"));
+    }
+
+    #[test]
+    fn older_years_show_the_year() {
+        // 2026-12-07 12:00（东八区）为“现在”
+        let now = jiff::Timestamp::from_millisecond(1_796_616_000_000).unwrap();
+        assert_eq!(when_at(1_796_616_000_000, now), "12-07 12:00");
+        // 同年 1 月 1 日零点仍只写月日；前一年最后一分钟带年份
+        assert_eq!(when_at(1_767_196_800_000, now), "01-01 00:00");
+        assert_eq!(when_at(1_767_196_800_000 - 60_000, now), "2025-12-31 23:59");
     }
 }

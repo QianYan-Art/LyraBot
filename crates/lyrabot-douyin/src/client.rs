@@ -19,7 +19,7 @@ pub const CONTENT_STATES: &[&str] = &[
 ];
 const CONTENT_ROOT_FIELDS: &[&str] = &[
     "ok", "state", "message", "releases", "plan", "job", "metrics", "ui", "covers", "cover_sources", "saved_sources",
-    "cover", "recovery", "total", "next_offset", "verification_submitted",
+    "cover", "recovery", "total", "next_offset", "verification_submitted", "staged",
 ];
 const RECOVERY_ACTIONS: &[&str] = &["login", "manual_verification", "check_account", "check_status", "maintenance", "inspect_result", "resume_stage", "prepare"];
 
@@ -98,7 +98,7 @@ impl Client {
         if body.len() > MAX_CONTENT_REQUEST {
             return Err("请求超过大小限制".into());
         }
-        let retry = matches!(action.as_str(), "list" | "job");
+        let retry = matches!(action.as_str(), "list" | "job" | "staged");
         let v = self.roundtrip(body, MAX_CONTENT_RESPONSE, retry).await?;
         validate_content(&v, &action)?;
         Ok(v)
@@ -155,8 +155,30 @@ pub fn validate_content(v: &Value, action: &str) -> Result<(), String> {
     if m.get("cover_sources").is_some_and(|x| !x.as_array().is_some_and(|a| a.iter().all(Value::is_object))) {
         return Err("cover_sources 响应无效".into());
     }
-    let _ = sanitize::is_token; // 净化扫描在 tools 中对去掉预览后的结果执行
+    if let Some(s) = m.get("staged") {
+        let ok = action == "staged"
+            && s.as_array().is_some_and(|a| {
+                a.iter().all(|p| {
+                    p.as_object().is_some_and(|o| {
+                        o.len() == 2
+                            && o.get("plan_id").and_then(Value::as_str).is_some_and(sanitize::is_token)
+                            && o.get("release_id").and_then(Value::as_str).is_some_and(sanitize::is_release_id)
+                    })
+                })
+            });
+        if !ok {
+            return Err("staged 响应无效".into());
+        }
+    }
     Ok(())
+}
+
+/// 仍在确认窗口内的发布预览（计划号, 作品编号）。
+pub fn staged_plans(v: &Value) -> Vec<(String, String)> {
+    v["staged"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| Some((p["plan_id"].as_str()?.to_owned(), p["release_id"].as_str()?.to_owned()))).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -175,5 +197,24 @@ mod tests {
         // 缺少必需字段时返回错误而不是 panic
         assert!(validate_content(&json!({}), "list").is_err());
         assert!(validate_content(&json!({"state": "ready", "message": "x"}), "list").is_err());
+    }
+
+    #[test]
+    fn staged_structure() {
+        let token = "a".repeat(32);
+        let ok = json!({"ok": true, "state": "ready", "message": "x", "staged": [{"plan_id": token, "release_id": "ep07"}]});
+        assert!(validate_content(&ok, "staged").is_ok());
+        assert_eq!(staged_plans(&ok), vec![(token.clone(), "ep07".to_owned())]);
+        assert!(validate_content(&json!({"ok": true, "state": "ready", "message": "x", "staged": []}), "staged").is_ok());
+        // 只在 staged 动作里出现；计划号、作品编号必须合规，不能夹带其他字段
+        assert!(validate_content(&ok, "list").is_err());
+        for bad in [
+            json!([{"plan_id": "short", "release_id": "ep07"}]),
+            json!([{"plan_id": token, "release_id": "EP/07"}]),
+            json!([{"plan_id": token, "release_id": "ep07", "path": "/tmp/x"}]),
+            json!({"plan_id": token}),
+        ] {
+            assert!(validate_content(&json!({"ok": true, "state": "ready", "message": "x", "staged": bad}), "staged").is_err(), "{bad}");
+        }
     }
 }

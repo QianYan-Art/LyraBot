@@ -1,6 +1,7 @@
 //! 会话清理与统计（/sessions、/gc、每周自动清理）。
 //!
 //! 可清理：已结束（closed）的主对话角色历史会话、已归档（archived）的后台任务与专员任务会话，且最后更新早于截止时间。
+//! 主对话角色会话删除后，其聊天文本仍留在 recall 索引里作为归档（见 `recall` 模块说明）。
 //! 永不清理：调用方指定保留的会话（当前会话）、进行中的会话。
 //! 会话之间可能共享历史（fork 的条目指向父会话条目、parent_session 外键），
 //! 只有不再被任何保留会话引用的候选才会删除，反复收缩到不动点。
@@ -98,7 +99,18 @@ impl Store {
                     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
                     tx.execute(&format!("DELETE FROM mailbox WHERE to_session IN ({list}) OR from_session IN ({list})"), [])?;
                     tx.execute(&format!("DELETE FROM run_queue WHERE worker IN ({list})"), [])?;
-                    tx.execute(&format!("DELETE FROM recall_fts WHERE session IN ({list})"), [])?;
+                    // 主对话角色会话的聊天文本留作归档：先补齐尚未入索引的条目，再把会话号取负，
+                    // 与之后可能复用同一编号的新会话区分开（见 recall 模块说明）；其余会话没有索引行
+                    let after = crate::recall::recall_checkpoint(&tx)?;
+                    let pending: Vec<(i64, SessionId, String, String, i64)> = {
+                        let mut st = tx.prepare(&format!(
+                            "SELECT e.id, e.session_id, e.kind, e.payload, e.created_at FROM entries e JOIN sessions s ON s.id = e.session_id
+                             WHERE e.session_id IN ({list}) AND s.kind = 'persona' AND e.id > ?1 ORDER BY e.id"
+                        ))?;
+                        st.query_map([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?
+                    };
+                    crate::recall::insert_recall_rows(&tx, pending)?;
+                    tx.execute(&format!("UPDATE recall_fts SET session = -CAST(session AS INTEGER) WHERE CAST(session AS INTEGER) IN ({list})"), [])?;
                     // 同一语句内删除整组条目；SQLite 在语句结束时检查外键
                     entries = tx.execute(&format!("DELETE FROM entries WHERE session_id IN ({list})"), [])?;
                     tx.execute(&format!("DELETE FROM sessions WHERE id IN ({list})"), [])?;
@@ -212,10 +224,56 @@ mod tests {
         let r = s.gc_sessions(30, vec![cur]).await.unwrap();
         assert_eq!(r.deleted_ids, vec![old]);
         // 删除后新条目会复用旧编号；检查点已回调，仍能入索引
-        s.append(cur, EntryKind::Message, json!({"role":"user","content":"新说的年糕近况"}), 1).await.unwrap();
+        let reused = s.append(cur, EntryKind::Message, json!({"role":"user","content":"新说的年糕近况"}), 1).await.unwrap();
         assert_eq!(s.index_recall().await.unwrap(), 1);
         let hits = s.recall_search("年糕", 0, 10).await.unwrap();
-        assert_eq!(hits.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), vec!["新说的年糕近况"], "旧会话索引已随 GC 删除");
+        let mut texts: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
+        texts.sort_unstable();
+        assert_eq!(texts, vec!["新说的年糕近况", "旧会话里说过的年糕"], "旧会话的文本作为归档保留，编号复用也不互相顶掉");
+        let old_hit = hits.iter().find(|h| h.text.contains("旧会话")).unwrap();
+        assert!(old_hit.session < 0, "归档行的会话号取负");
+        assert_eq!(old_hit.entry, reused, "确实发生了条目编号复用");
+    }
+
+    #[tokio::test]
+    async fn gc_archives_unindexed_persona_text_even_when_session_id_is_reused() {
+        let s = Store::in_memory().unwrap();
+        let w = s.create_session(sess(SessionKind::Worker)).await.unwrap();
+        let cur = s.create_session(sess(SessionKind::Persona)).await.unwrap();
+        s.append(w, EntryKind::Message, json!({"role":"user","content":"执行者会话里的年糕"}), 1).await.unwrap();
+        s.update_session(w, None, None, Some(SessionStatus::Archived)).await.unwrap();
+        // 编号最大的旧会话，且从未被 recall 检索过（索引里没有它）
+        let old = s.create_session(sess(SessionKind::Persona)).await.unwrap();
+        s.append(old, EntryKind::Message, json!({"role":"user","content":"上个月说想去苏州看园林"}), 1).await.unwrap();
+        s.append(old, EntryKind::Message, json!({"role":"tool","content":"工具输出 苏州"}), 1).await.unwrap();
+        s.append(old, EntryKind::Compaction, json!({"summary":"聊过苏州园林旅行计划","first_kept":null,"tokens_before":1}), 0).await.unwrap();
+        s.update_session(old, None, None, Some(SessionStatus::Closed)).await.unwrap();
+        for id in [w, old] {
+            age(&s, id, 40).await;
+        }
+        let r = s.gc_sessions(30, vec![cur]).await.unwrap();
+        assert_eq!(r.deleted_ids, vec![w, old]);
+        assert_eq!(s.stats().await.unwrap().entries, 0, "原始条目照常删除");
+        // 新会话复用了被删会话的编号：归档内容不能被当成“当前会话仍在上下文里的部分”过滤掉
+        let next = s.create_session(sess(SessionKind::Persona)).await.unwrap();
+        assert_eq!(next, old, "确实发生了会话编号复用");
+        s.append(next, EntryKind::Message, json!({"role":"user","content":"这次又聊到苏州"}), 1).await.unwrap();
+        s.index_recall().await.unwrap();
+        let hits = s.recall_search("苏州", next, 10).await.unwrap();
+        assert_eq!(
+            hits.iter().map(|h| (h.role.as_str(), h.text.as_str())).collect::<Vec<_>>(),
+            vec![("summary", "聊过苏州园林旅行计划"), ("user", "上个月说想去苏州看园林")],
+            "只返回归档（含摘要），不含工具输出与仍在上下文里的新消息"
+        );
+        assert!(s.recall_search("年糕", 0, 10).await.unwrap().is_empty(), "执行者会话不进归档");
+        // 最近对话：按时间排序，归档也在其中
+        let recent = s.recall_recent(next, 10).await.unwrap();
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().all(|h| h.session < 0));
+        // 再次 GC 不会重复归档或误删归档
+        let again = s.gc_sessions(30, vec![next]).await.unwrap();
+        assert!(again.deleted_ids.is_empty());
+        assert_eq!(s.recall_search("苏州", next, 10).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

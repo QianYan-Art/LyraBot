@@ -90,7 +90,7 @@ impl DouyinContent {
 QQ 图片可用 cover_sources / cover_import 单图入库。复用库中封面用 cover_reuse（目标 release_id、来源 from_release_id、来源 cover_id），取得目标的新 cover_id 后再 prepare，不能把别的作品的旧 ID 直接用于目标作品。\
 封面预览会自动发出供核对；只有 cover_import_saved 导入的制作目录单图不发预览，它只是配对素材，配对后由 cover_pair 发出那两张双槽预览。选定后用 prepare（必须传 cover_id）确认标题、简介、封面、可见范围和可选定时（publish_at 带时区）；prepare 返回 plan.plan_id，stage/resume_stage/draft 必须完整传入，不缩略。\
 需要发布时用 stage 上传并生成平台待确认预览；editor_ready 只表示预览就绪，不等于已获授权。要存草稿就调用 draft。\
-公开发布不由你执行：stage 完成后提醒在 QQ 私聊发送“确认发布 <plan_id>”，程序会直接提交并跟进；你没有、也不需要发布动作。\
+公开发布不由你执行：stage 完成后提醒在 QQ 私聊发送“确认发布”（只有这一个待发布预览时即可；同时有多个时发“确认发布 <plan_id>”），程序会直接提交并跟进；你没有、也不需要发布动作。\
 上传是后台任务，in_progress 时如实汇报当前阶段并结束本轮，不要循环轮询；之后可用 job 查询同一任务。预览最长有效 15 分钟，stage 后不要调用 login/status/metrics 或另一次 prepare（会导航使预览失效），job 查询不会导航。\
 按 recovery.action 处理错误：resume_stage 用相同 plan_id 调 resume_stage；prepare 表示可重新准备；login 会自动附二维码；manual_verification/check_account 需要人工处理；inspect_result 表示已尝试提交且结果待核查，禁止重试。\
 合集、位置、下载权限、付费与商品链接尚未接入，被要求时说明限制。".into(),
@@ -154,7 +154,7 @@ pub fn validate(args: &Value) -> Result<String, String> {
         }
         "stage" | "resume_stage" | "draft" => only(&["action", "plan_id"]) && is_token(s("plan_id")),
         "job" => only(&["action", "job_id"]) && is_hex32(s("job_id")),
-        "publish" => return Err("公开发布由用户在 QQ 发送“确认发布 <plan_id>”后由程序直接提交，你不能调用发布。".into()),
+        "publish" => return Err("公开发布由用户在 QQ 发送“确认发布”（多个预览时带 plan_id）后由程序直接提交，你不能调用发布。".into()),
         _ => false,
     };
     if ok { Ok(a) } else { Err(format!("{a} 的参数无效；未执行任何操作。stage/draft 使用 prepare 返回的完整 plan_id。")) }

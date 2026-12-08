@@ -35,6 +35,11 @@ pub fn confirm_token(text: &str) -> Option<&str> {
     is_token(t).then_some(t)
 }
 
+/// 整条消息只有“确认发布”四个字（首尾空白已去掉）：发布当前唯一的待发布预览。
+pub fn is_bare_confirm(text: &str) -> bool {
+    text == "确认发布"
+}
+
 /// 纯文本六位数字（短信验证码）。
 pub fn sms_code(text: &str) -> Option<&str> {
     let t = text.trim();
@@ -148,6 +153,10 @@ mod tests {
         assert!(is_release_id("ep02-starlib") && !is_release_id("-x") && !is_release_id("A1"));
         assert_eq!(confirm_token("确认发布 abcdefghijklmnopqrstuvwxyz012-_9"), Some("abcdefghijklmnopqrstuvwxyz012-_9"));
         assert_eq!(confirm_token("确认发布  abcdefghijklmnopqrstuvwxyz012-_9"), None);
+        assert!(is_bare_confirm("确认发布"));
+        for t in ["确认发布吧", "确认发布。", "先别确认发布", "确认 发布", "确认发布 ep07"] {
+            assert!(!is_bare_confirm(t), "{t}");
+        }
         assert_eq!(sms_code(" 123456 "), Some("123456"));
         assert_eq!(sms_code("1234567"), None);
     }

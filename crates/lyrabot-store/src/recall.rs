@@ -1,6 +1,10 @@
 //! 过往对话检索（`recall` 工具）：主对话角色会话里用户与角色的文字、以及压缩摘要，增量写入 FTS5 trigram 索引。
-//! trigram 能匹配任意 3 字以上的中文片段；更短的查询退回子串扫描。GC 删除会话时一并删除索引并回调检查点。
+//! trigram 能匹配任意 3 字以上的中文片段；更短的查询退回子串扫描。
 //! 索引与检查点在同一事务里推进（存储线程串行执行），并发调用不会重复入索引。
+//!
+//! GC 删除主对话角色会话时，先补齐它尚未入索引的条目，再把它的索引行改为归档（会话号取负），只删原始条目：
+//! 一个月前聊过的事仍能翻到。会话号和条目号在删除后可能被新会话复用，所以归档行用负的会话号与新会话区分，
+//! 去重按（会话, 条目, 时间）进行，“最近对话”按时间排序。
 
 use crate::{Result, Store};
 use rusqlite::OptionalExtension;
@@ -10,6 +14,7 @@ use rusqlite::params;
 /// 一条检索命中。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecallHit {
+    /// 所属会话；负数表示该会话已被 GC 删除、这是保留下来的归档文本（取绝对值为原会话号）
     pub session: SessionId,
     pub entry: EntryId,
     /// user / assistant / summary
@@ -46,16 +51,34 @@ fn extract(kind: &str, payload: &serde_json::Value) -> Option<(String, String)> 
     (!text.is_empty()).then(|| (role, text.chars().take(MAX_INDEX_CHARS).collect()))
 }
 
+/// 索引检查点：已入索引的最大条目编号。
+pub(crate) fn recall_checkpoint(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<EntryId> {
+    Ok(tx
+        .query_row("SELECT value FROM kv WHERE key=?1", [KV_RECALL_CKPT], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
+/// 把若干条目（编号、会话、种类、载荷 JSON、时间）中可检索的文本写入索引，返回写入条数。
+pub(crate) fn insert_recall_rows(tx: &rusqlite::Transaction<'_>, rows: Vec<(EntryId, SessionId, String, String, i64)>) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for (id, session, kind, payload, at) in rows {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
+        if let Some((role, text)) = extract(&kind, &v) {
+            tx.execute("INSERT INTO recall_fts(text, session, entry, role, at) VALUES(?1,?2,?3,?4,?5)", params![text, session, id, role, at])?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 impl Store {
     /// 把检查点之后的主对话角色会话条目写入索引并推进检查点（同一事务），返回本次入索引的条目数。
     pub async fn index_recall(&self) -> Result<usize> {
         self.call(move |c| {
             let tx = c.transaction()?;
-            let after: EntryId = tx
-                .query_row("SELECT value FROM kv WHERE key=?1", [KV_RECALL_CKPT], |r| r.get::<_, String>(0))
-                .optional()?
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
+            let after = recall_checkpoint(&tx)?;
             let rows: Vec<(EntryId, SessionId, String, String, i64)> = {
                 let mut st = tx.prepare_cached(
                     "SELECT e.id, e.session_id, e.kind, e.payload, e.created_at FROM entries e
@@ -65,17 +88,7 @@ impl Store {
                 st.query_map([after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?
             };
             let Some(last) = rows.last().map(|r| r.0) else { return Ok(0) };
-            let mut n = 0;
-            for (id, session, kind, payload, at) in rows {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
-                if let Some((role, text)) = extract(&kind, &v) {
-                    tx.execute(
-                        "INSERT INTO recall_fts(text, session, entry, role, at) VALUES(?1,?2,?3,?4,?5)",
-                        params![text, session, id, role, at],
-                    )?;
-                    n += 1;
-                }
-            }
+            let n = insert_recall_rows(&tx, rows)?;
             tx.execute(
                 "INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![KV_RECALL_CKPT, last.to_string()],
@@ -100,7 +113,7 @@ impl Store {
         let mut hits: Vec<RecallHit> = Vec::new();
         for term in terms.into_iter().take(6) {
             for h in self.recall_term(term, current, cutoff, limit).await? {
-                if !hits.iter().any(|x| x.entry == h.entry) {
+                if !hits.iter().any(|x| (x.session, x.entry, x.at) == (h.session, h.entry, h.at)) {
                     hits.push(h);
                 }
             }
@@ -117,7 +130,7 @@ impl Store {
             let mut st = c.prepare_cached(
                 "SELECT session, entry, role, at, text FROM recall_fts
                  WHERE (CAST(session AS INTEGER) != ?1 OR CAST(entry AS INTEGER) < ?3)
-                 ORDER BY CAST(entry AS INTEGER) DESC LIMIT ?2",
+                 ORDER BY CAST(at AS INTEGER) DESC, CAST(entry AS INTEGER) DESC LIMIT ?2",
             )?;
             Ok(st
                 .query_map(params![current, limit, cutoff], |r| {

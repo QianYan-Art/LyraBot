@@ -171,6 +171,7 @@ def validate_request(value):
         "verification_request_sms": {"action", "job_id"},
         "verification_submit": {"action", "job_id", "code"},
         "job": {"action", "job_id"},
+        "staged": {"action"},
     }
     if action not in allowed or set(value) - allowed[action]:
         raise ValueError("作品请求包含未支持的操作或字段")
@@ -331,6 +332,21 @@ class ContentManager:
         remaining = max((item["deadline"] - time.monotonic() for item in proofs), default=0)
         return max(0, min(EDITOR_LEASE_SECONDS, remaining))
 
+    def staged_plans(self):
+        """仍在确认窗口内、可以直接发布的预览（计划号与作品编号），供用户只发“确认发布”时定位唯一目标。"""
+        if self._staged and self.editor_lease_remaining() <= 0:
+            self.invalidate_editor()
+        now = time.monotonic()
+        plans = []
+        for token, proof in self._staged.items():
+            if proof["deadline"] <= now:
+                continue
+            job = next((j for j in self.jobs.values() if j.get("action") == "stage" and j.get("token") == token
+                        and j.get("state") == "editor_ready"), None)
+            if job is not None:
+                plans.append({"plan_id": token, "release_id": job["release_id"]})
+        return plans
+
     def _job_response(self, job):
         if job.get("state") == "editor_ready" and self.editor_lease_remaining() <= 0:
             self.invalidate_editor()
@@ -452,6 +468,8 @@ class ContentManager:
                 return await self._verification_action(request)
             if action == "list":
                 return response("ready", "仅列出已校验并暂存到服务器的作品。", releases=self.store.list_releases())
+            if action == "staged":
+                return response("ready", "仍在确认窗口内的发布预览。", staged=self.staged_plans())
             if action == "job":
                 job = self.jobs.get(request["job_id"])
                 if job is None:

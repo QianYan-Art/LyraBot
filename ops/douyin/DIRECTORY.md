@@ -31,7 +31,7 @@
 6. 结果未知的提交（`needs_attention` 且 `commit_attempted`）不会触发自动收尾，在人工核实前不清理。
 7. 自动收尾上线前已发布、或收尾 `failed` 的作品，由运维专员按第 1、2 条核对后人工补做。
 
-回归测试：`ops/douyin/test_retention.py`（在 `ops/douyin` 下运行 `python -m unittest test_retention`，需要 Pillow）。
+回归测试：`ops/douyin/test_retention.py`（在 `ops/douyin` 下运行 `python -m unittest test_retention`，需要 Pillow）；只发“确认发布”的预览定位见 `test_staged.py`（`python -m unittest test_staged`）。
 
 按此清理后，封面库（`cover_library`）里只剩待发布作品的封面。`cover_reuse` 可把库中仍在的封面重新绑定到目标作品（目标 `release_id`、来源 `from_release_id`），跨期不能直接套用源封面 ID，复用不触发上传或发布。
 
@@ -43,4 +43,4 @@
 `cover_pair` 配对，检查双槽预览后选择该 ID；`cover_import_saved` 导入的单图只校验、不发预览，配对后由 `cover_pair` 发出两张双槽预览；图库浏览、复用、QQ 图片与视频提帧仍各自附预览。9:16 不替代竖封面 3:4。
 
 旧 `covers/<期号>/<封面ID>/` 仍兼容。分类迁移不改图片、ID 和清单；不能同时保留同 ID 的多份目录。
-发布确认由用户发送“确认发布 <plan_id>”后程序直接提交，参数与校验见 LyraBot `docs/06-tools-plugins.md` 第 3 节。
+发布确认由用户发送“确认发布 <plan_id>”后程序直接提交；只发“确认发布”时，程序经 `staged` 动作查找确认窗口内的预览，恰好一个才提交，没有或多个时不提交并说明。参数与校验见 LyraBot `docs/06-tools-plugins.md` 第 3 节。

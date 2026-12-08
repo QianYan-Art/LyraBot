@@ -17,12 +17,12 @@
 | `expressions` | 说法库 |
 | `memory_candidates` | 学习器提取、等待整理的记忆候选（v4） |
 | `memory_revisions` | 记忆整理的修订：整理前后全文与变更说明，保留最近 20 次（v4） |
-| `recall_fts` | 过往对话检索的 FTS5 trigram 索引（v4） |
+| `recall_fts` | 过往对话检索的 FTS5 trigram 索引（v4）；会话号为负的行是已被 GC 删除的主对话角色会话的归档文本 |
 | `cron_jobs` | 定时任务（动作 JSON，一次性任务带 `once`） |
 | `quota` | QQ 主动消息月度额度计数（`qq_proactive:YYYY-MM`），发送前原子占用、失败归还（v5 起，旧版存在 kv 中，迁移时转入） |
 | `kv` | 杂项状态（当前人格会话、记忆快照、学习进度、检索检查点、QQ 会话、上次清理时间等） |
 
-- 清理：`/gc [天数]` 与每周一次的自动清理删除已结束且超过 N 天的会话及已归档的后台任务/专员任务会话（默认 30 天），连同其条目、信件、插话、检索索引与 kv；当前会话、排队或运行中的执行者/专员任务、被较新会话引用的历史与还有未确认汇报的会话保留（长期记忆文件独立存放于 `<memory_dir>`，不受会话 GC 影响）。删除较多时执行 `wal_checkpoint(TRUNCATE)` 与 `VACUUM`。
+- 清理：`/gc [天数]` 与每周一次的自动清理删除已结束且超过 N 天的会话及已归档的后台任务/专员任务会话（默认 30 天），连同其条目、信件、插话与 kv；主对话角色会话的聊天文本与摘要保留在检索索引里作为归档，供 `recall` 翻旧账（只有文字，每条至多 2000 字）；当前会话、排队或运行中的执行者/专员任务、被较新会话引用的历史与还有未确认汇报的会话保留（长期记忆文件独立存放于 `<memory_dir>`，不受会话 GC 影响）。删除较多时执行 `wal_checkpoint(TRUNCATE)` 与 `VACUUM`。
 - 媒体：`<media_dir>` 每小时检查一次，删除 24 小时前的文件，跳过未确认汇报、发件箱与发送中引用的文件。
 - 服务器文件布局：程序 `/opt/lyrabot/bin/lyrabot`（`lyrabot.prev` 为上一版）、资产与文档 `/opt/lyrabot/{persona,agents,skills,tools,docs}`、部署提交号 `/opt/lyrabot/VERSION`；配置 `/etc/lyrabot/lyrabot.toml`、凭据 `/etc/lyrabot/secrets/*`（属主 `lyrabot`，0600）；数据 `/var/lib/lyrabot/{lyrabot.db,memory,media,stickers,workspace}`；日志进 journald，shell 审计在 `/var/log/lyrabot/audit.jsonl`（达到 5 MB 自动轮转为 `.1`）。
 

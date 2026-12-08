@@ -35,9 +35,14 @@ fn tally(changes: &[String]) -> String {
     let parts: Vec<String> =
         [("新增", n("新增")), ("修改", n("修改")), ("删除", n("删除"))].into_iter().filter(|(_, k)| *k > 0).map(|(l, k)| format!("{l} {k} 条")).collect();
     let mut s = if parts.is_empty() { "没有改动".to_owned() } else { parts.join("、") };
-    let limited: Vec<&String> = changes.iter().filter(|c| c.starts_with("未新增") || c.contains("保持原样")).collect();
-    if !limited.is_empty() {
-        s.push_str(&format!("；{} 项因记忆文件接近字数上限没有写入，可用 /learn list 记忆 查看后删掉旧条目", limited.len()));
+    // 单条超长（模型写得太长，原句保留）与整份文件快满是两回事，处理办法不同，分开说明
+    let too_long = changes.iter().filter(|c| c.contains(consolidate::TOO_LONG)).count();
+    let file_full = changes.iter().filter(|c| (c.starts_with("未新增") && !c.contains(consolidate::TOO_LONG)) || c.contains("保持原样")).count();
+    if too_long > 0 {
+        s.push_str(&format!("；{too_long} 项因单条超过 {} 字没有写入（原句保留）", consolidate::ENTRY_CHARS));
+    }
+    if file_full > 0 {
+        s.push_str(&format!("；{file_full} 项因记忆文件接近字数上限没有写入，可用 /learn list 记忆 查看后删掉旧条目"));
     }
     s
 }
@@ -183,8 +188,12 @@ impl Runtime {
         });
         let entries = self.store.messages_between(session, ckpt, failed.map(|(upper, _)| upper), 200).await?;
         let last = entries.last().map(|e| e.id).unwrap_or(ckpt);
-        let msgs: Vec<Message> = entries.into_iter().filter_map(|e| serde_json::from_value(e.payload).ok()).collect();
         let kit = self.kit();
+        // 每条消息带上发送日期，供学习器给关系里的重要时刻写日期
+        let msgs: Vec<(String, Message)> = entries
+            .into_iter()
+            .filter_map(|e| Some((kit.persona.date_label(e.created_at), serde_json::from_value(e.payload).ok()?)))
+            .collect();
         let text = learner::transcript(&msgs, kit.persona.user_name(), kit.persona.name());
         let pcfg = c.provider(&c.persona.provider).context("persona provider 未配置")?;
         let provider = lyrabot_llm::build(pcfg)?;
@@ -434,15 +443,25 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::tally;
+    use super::{consolidate, tally};
 
     #[test]
     fn tally_counts_change_kinds() {
-        let changes = vec!["新增（关于用户）：甲".to_owned(), "修改 u1：乙 → 丙".to_owned(), "新增（约定与共同的事）：丁".to_owned(), "未新增（user 已接近上限）：戊".to_owned()];
+        let changes = vec!["新增（关于用户）：甲".to_owned(), "修改 u1：乙 → 丙".to_owned(), "新增（约定、没做完的事与重要时刻）：丁".to_owned(), "未新增（user 已接近上限）：戊".to_owned()];
         assert_eq!(tally(&changes), "新增 2 条、修改 1 条；1 项因记忆文件接近字数上限没有写入，可用 /learn list 记忆 查看后删掉旧条目");
         assert_eq!(tally(&[]), "没有改动");
         // 只有超限项、文件没有变化时也要说明，不能显示成“没有改动”了事
         let only = vec!["记忆 整理后会超过 2000 字，本次保持原样".to_owned()];
         assert!(tally(&only).starts_with("没有改动；1 项因记忆文件接近字数上限"), "{}", tally(&only));
+        // 单条超长被放弃：与“文件快满”分开说明，且不计入修改
+        // 用 apply 产生的真实说明，避免测试与实际文案脱节
+        let files = std::collections::BTreeMap::from([("user".to_owned(), vec!["丙".to_owned()]), ("memory".to_owned(), vec!["甲".to_owned()])]);
+        let ops = vec![
+            consolidate::Op::Update { id: "m1".into(), text: "长".repeat(consolidate::ENTRY_CHARS + 1) },
+            consolidate::Op::Add { target: "memory".into(), text: "长".repeat(consolidate::ENTRY_CHARS + 1) },
+            consolidate::Op::Update { id: "u1".into(), text: "丁".into() },
+        ];
+        let (_, rejected) = consolidate::apply(&files, ops, "用户");
+        assert_eq!(tally(&rejected), "修改 1 条；2 项因单条超过 80 字没有写入（原句保留）");
     }
 }

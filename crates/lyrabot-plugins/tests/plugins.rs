@@ -53,7 +53,7 @@ impl Drop for TempDir {
 }
 
 fn host(base: &str) -> (Host, TempDir) {
-    let dir = std::env::temp_dir().join(format!("lyrabot-plugins-{}-{}", std::process::id(), base.len() + rand()));
+    let dir = std::env::temp_dir().join(format!("lyrabot-plugins-{}-{}", std::process::id(), next_dir_id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("k.txt"), "k").unwrap();
     std::fs::write(dir.join("img.key"), "imgkey\n").unwrap();
@@ -110,8 +110,10 @@ model = "grok-chat-fast"
     (Host::new(Arc::new(ConfigHandle::open(dir.join("lyrabot.toml")).unwrap())), TempDir(dir))
 }
 
-fn rand() -> usize {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as usize
+/// 每个测试独占一个临时目录：按时间取名在并行测试中会撞名（Windows 时钟精度约 100 ns），一个测试结束时会删掉别人的目录。
+fn next_dir_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 前置 CDN 只等 15 秒响应头：grok 请求必须流式，内容由 SSE 增量拼接。

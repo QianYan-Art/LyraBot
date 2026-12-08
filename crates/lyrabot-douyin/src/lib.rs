@@ -1,7 +1,8 @@
 //! 抖音外部服务接入（docs/06-tools-plugins.md 第 3 节）：连接 lyrabot-douyin 的 Unix socket。
 //!
 //! 与 Hermes 插件的差异：
-//! - 公开发布不再由模型调用：用户在 QQ 发送“确认发布 <plan_id>”后，运行时经 [`Douyin::intercept`] 直接提交发布，
+//! - 公开发布不再由模型调用：用户在 QQ 发送“确认发布”（只有一个待发布预览时）或“确认发布 <plan_id>”后，
+//!   运行时经 [`Douyin::intercept`] 直接提交发布，
 //!   并跟进任务状态；需要短信验证时自动请求发码，用户回复的六位数字同样由程序接收，不进入模型、工具参数或会话记录。
 //! - 只在存在发码窗口时拦截六位数字，其余时候数字消息照常交给主对话角色。
 //!
@@ -100,6 +101,13 @@ impl Douyin {
             return Intercept::Handled {
                 notice: "收到发布确认，程序正在直接提交，结果出来后告诉你。".into(),
                 work: Some(Box::pin(async move { me.publish(token).await })),
+            };
+        }
+        if sanitize::is_bare_confirm(t) {
+            let me = self.clone();
+            return Intercept::Handled {
+                notice: "收到发布确认，正在查找待发布的预览；只有一个时直接提交，结果出来后告诉你。".into(),
+                work: Some(Box::pin(async move { me.publish_only_staged().await })),
             };
         }
         if let Some(code) = sanitize::sms_code(t) {
@@ -292,6 +300,24 @@ impl Douyin {
         last
     }
 
+    /// 用户只发“确认发布”：确认窗口内恰好一个待发布预览时直接提交；没有或多于一个时不提交，说明原因。
+    async fn publish_only_staged(&self) -> Outcome {
+        let plans = match self.client.content(json!({"action": "staged"})).await {
+            Ok(v) => client::staged_plans(&v),
+            Err(e) => {
+                tracing::warn!(error = %e, "查询待发布预览失败");
+                return refuse_bare_confirm(
+                    "查不到待发布的预览（抖音服务暂时没有响应），这次没有提交任何内容。稍后再发一次“确认发布”就行。",
+                    format!("查询待发布预览失败（{e}），没有提交"),
+                );
+            }
+        };
+        match pick_only_staged(&plans) {
+            Ok(token) => self.publish(token.to_owned()).await,
+            Err(refused) => refused,
+        }
+    }
+
     /// 用户确认后直接提交发布，并跟进到结果或需要短信验证。
     async fn publish(&self, token: String) -> Outcome {
         let res = match self.client.content(json!({"action": "publish", "token": token})).await {
@@ -324,6 +350,29 @@ impl Douyin {
         };
         Outcome { user_notice: None, persona_note: Some(note) }
     }
+}
+
+/// 从待发布预览（计划号, 作品编号）里挑出唯一的那个；没有或多于一个时返回拒绝提交的结果。
+fn pick_only_staged(plans: &[(String, String)]) -> Result<&str, Outcome> {
+    match plans {
+        [(token, _)] => Ok(token),
+        [] => Err(refuse_bare_confirm(
+            "现在没有待发布的预览：预览就绪后只保留 15 分钟，可能已经过期或还没生成好。这次没有提交任何内容，需要的话先重新生成预览。",
+            "没有仍在确认窗口内的预览，没有提交".to_owned(),
+        )),
+        many => {
+            let list: Vec<String> = many.iter().map(|(token, release)| format!("{release}：确认发布 {token}")).collect();
+            Err(refuse_bare_confirm(
+                &format!("现在有 {} 个待发布的预览，为免发错这次没有提交。请发送对应的一条：\n{}", many.len(), list.join("\n")),
+                format!("有 {} 个待发布预览，等对方指定计划号，没有提交", many.len()),
+            ))
+        }
+    }
+}
+
+/// 只发“确认发布”但没有提交时的结果：直接告诉用户原因，并让主对话角色知道（不要替用户重新提交）。
+fn refuse_bare_confirm(user: &str, why: String) -> Outcome {
+    Outcome { user_notice: Some(user.to_owned()), persona_note: Some(format!("〔抖音发布：对方只发了“确认发布”，{why}。程序已直接告诉对方原因，不要自行提交发布。〕")) }
 }
 
 /// 删除 `saved_root/<release>/`；不存在返回 false。不跟随符号链接，编号须先经 `is_release_id` 校验。
@@ -369,6 +418,29 @@ mod tests {
     }
 
     #[test]
+    fn bare_confirm_publishes_only_a_single_preview() {
+        let a = ("a".repeat(32), "ep07".to_owned());
+        let b = ("b".repeat(32), "ep08".to_owned());
+        assert_eq!(pick_only_staged(std::slice::from_ref(&a)).ok(), Some(a.0.as_str()), "恰好一个：提交它");
+        // 没有：不提交，直接告诉用户，也让主对话角色知道
+        let none = pick_only_staged(&[]).unwrap_err();
+        assert!(none.user_notice.as_deref().is_some_and(|n| n.contains("没有待发布的预览") && n.contains("没有提交")));
+        assert!(none.persona_note.as_deref().is_some_and(|n| n.contains("不要自行提交")));
+        // 多个：不提交，列出每个作品对应的完整口令
+        let many = pick_only_staged(&[a.clone(), b.clone()]).unwrap_err();
+        let n = many.user_notice.unwrap();
+        assert!(n.contains("2 个") && n.contains(&format!("ep07：确认发布 {}", a.0)) && n.contains(&format!("ep08：确认发布 {}", b.0)), "{n}");
+    }
+
+    #[tokio::test]
+    async fn bare_confirm_does_not_publish_when_service_is_down() {
+        let (d, dir) = dy("bare-down");
+        let out = d.publish_only_staged().await;
+        assert!(out.user_notice.as_deref().is_some_and(|n| n.contains("没有提交")), "{:?}", out.user_notice);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn intercept_rules() {
         let (d, dir) = dy("intercept");
         assert!(matches!(d.intercept("晚上吃什么", &[]), Intercept::Pass));
@@ -379,6 +451,12 @@ mod tests {
             Intercept::Pass => panic!("确认发布应被程序接管"),
         }
         assert!(matches!(d.intercept("确认发布 短", &[]), Intercept::Pass));
+        // 只发“确认发布”也由程序接管（查找唯一预览）；带别的字的照常交给主对话角色
+        match d.intercept("  确认发布 ", &[]) {
+            Intercept::Handled { notice, work } => assert!(notice.contains("查找待发布的预览") && work.is_some()),
+            Intercept::Pass => panic!("只发确认发布应被程序接管"),
+        }
+        assert!(matches!(d.intercept("确认发布吧", &[]), Intercept::Pass));
         // 有窗口但未就绪：拦截且不执行
         *d.binding.lock().unwrap() = Some(Binding {
             job_id: "j".into(), requested_at: Instant::now(), expires_at: Instant::now() + VERIFY_TTL,

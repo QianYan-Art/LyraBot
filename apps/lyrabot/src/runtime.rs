@@ -56,7 +56,7 @@ impl PersonaKit {
         let memory = Memory::new(
             vec![
                 MemoryTarget { name: "user".into(), file: pc.memory_dir.join("user.md"), about: format!("关于{uname}的事实与偏好") },
-                MemoryTarget { name: "memory".into(), file: pc.memory_dir.join("memory.md"), about: "你自己的备忘（你们之间的约定、共同的事）".into() },
+                MemoryTarget { name: "memory".into(), file: pc.memory_dir.join("memory.md"), about: "你自己的备忘（你们之间的约定、没做完的事与重要时刻）".into() },
             ],
             &format!("只在{uname}明确让你记住、或纠正你记错的事时写；日常聊到的事实与约定会在后台自动整理进记忆，不必每次都写。"),
         )
