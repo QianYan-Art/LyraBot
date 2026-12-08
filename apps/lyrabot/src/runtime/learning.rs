@@ -465,7 +465,9 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{consolidate, needs_repair_check, tally};
+    use super::{KV_REV_APPLIED, consolidate, needs_repair_check, tally};
+    use crate::runtime::test_support::{FakeLlm, test_runtime};
+    use lyrabot_command::LearnCmd;
 
     #[test]
     fn startup_repair_only_checks_revisions_newer_than_applied() {
@@ -496,5 +498,91 @@ mod tests {
         ];
         let (_, rejected) = consolidate::apply(&files, ops, "用户");
         assert_eq!(tally(&rejected), "修改 1 条；2 项因单条超过 80 字没有写入（原句保留）");
+    }
+
+    /// 整理、重启补写与撤销走真实的运行时、数据库与记忆文件，只把模型换成本地假服务。
+    #[tokio::test]
+    async fn consolidation_writes_marks_and_survives_restart_and_undo() {
+        let llm = FakeLlm::start(200);
+        let (rt, dir) = test_runtime(&llm.base, "learn").await;
+        let mem = |rt: &crate::runtime::Runtime| rt.read_memory().unwrap()["memory"].clone();
+        let applied = |rt: std::sync::Arc<crate::runtime::Runtime>| async move { rt.store().kv_get(KV_REV_APPLIED).await.unwrap() };
+        let cand = |text: &str| vec![("memory".to_owned(), text.to_owned(), "stated".to_owned())];
+        rt.write_memory("memory", &["甲".to_owned()]).unwrap();
+
+        // 模型失败：不写文件、不记修订，候选留到下次
+        llm.status.store(400, std::sync::atomic::Ordering::SeqCst);
+        rt.store().add_memory_candidates(cand("乙")).await.unwrap();
+        assert!(rt.learn_once(true).await.is_err());
+        assert_eq!(rt.store().memory_candidates().await.unwrap().len(), 1);
+        assert!(rt.store().last_memory_revision().await.unwrap().is_none());
+
+        // 正常整理：文件写入新条目，并记为已写完
+        llm.set_reply(r#"[{"op":"add","target":"memory","text":"乙"}]"#);
+        let out = rt.learn_once(true).await.unwrap().unwrap();
+        assert!(out.contains("新增 1 条"), "{out}");
+        assert_eq!(mem(&rt), ["甲", "乙"]);
+        let rev = rt.store().last_memory_revision().await.unwrap().unwrap().id;
+        assert_eq!(applied(rt.clone()).await, Some(rev.to_string()));
+
+        // 人工把文件改回整理前的样子（2026-12-08 线上情形）：重启后不得被写回
+        rt.write_memory("memory", &["甲".to_owned()]).unwrap();
+        assert_eq!(rt.repair_interrupted_consolidation().await.unwrap(), None);
+        assert_eq!(mem(&rt), ["甲"]);
+
+        // 修订已记下、文件还没写就退出：重启时补写完整
+        let json = |v: &[&str]| serde_json::json!({"memory": consolidate::render(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())}).to_string();
+        let crashed = rt.store().commit_consolidation(vec![], "新增 丙".into(), json(&["甲"]), json(&["甲", "丙"])).await.unwrap();
+        assert_eq!(rt.repair_interrupted_consolidation().await.unwrap(), Some(crashed));
+        assert_eq!(mem(&rt), ["甲", "丙"]);
+
+        // 撤销后修订号会被复用：复用的号写到一半退出，仍要补写
+        let undo = rt.learn_command(LearnCmd::Undo).await.unwrap();
+        assert!(undo.contains("已撤销"), "{undo}");
+        assert_eq!(mem(&rt), ["甲"]);
+        let reused = rt.store().commit_consolidation(vec![], "新增 丁".into(), json(&["甲"]), json(&["甲", "丁"])).await.unwrap();
+        assert_eq!(reused, crashed, "SQLite 复用了被撤销的修订号");
+        assert_eq!(rt.repair_interrupted_consolidation().await.unwrap(), Some(reused));
+        assert_eq!(mem(&rt), ["甲", "丁"]);
+
+        // 模型给出超长新增：整条放弃，文件不变、候选清掉，结果里说明原因
+        rt.store().add_memory_candidates(cand("戊")).await.unwrap();
+        llm.set_reply(&format!(r#"[{{"op":"add","target":"memory","text":"{}"}}]"#, "长".repeat(consolidate::ENTRY_CHARS + 1)));
+        let out = rt.learn_once(true).await.unwrap().unwrap();
+        assert!(out.contains("单条超过 80 字"), "{out}");
+        assert_eq!(mem(&rt), ["甲", "丁"]);
+        assert!(rt.store().memory_candidates().await.unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 学习器读真实会话：解析失败不推进进度；成功时进度推进，超长候选丢弃，对话按日期分段交给模型。
+    #[tokio::test]
+    async fn learner_batch_queues_candidates_and_keeps_progress_on_bad_output() {
+        let llm = FakeLlm::start(200);
+        let (rt, dir) = test_runtime(&llm.base, "learner").await;
+        let session = rt.session();
+        for m in [lyrabot_core::Message::user("下周日晚上我们一起复盘第七期吧"), lyrabot_core::Message::assistant("好呀，就这么说定了")] {
+            rt.store().append(session, lyrabot_store::EntryKind::Message, serde_json::to_value(m).unwrap(), 0).await.unwrap();
+        }
+        let lc = rt.cfg.get().persona.learner.clone();
+        let ckpt = || async { rt.store().kv_get(&crate::runtime::kv_learn_ckpt(session)).await.unwrap() };
+
+        llm.set_reply("不是 JSON");
+        let out = rt.learn_batch(session, 0, &lc).await.unwrap();
+        assert!(out.contains("无法解析（第 1 次）"), "{out}");
+        assert_eq!(ckpt().await, None, "解析失败不推进进度");
+
+        let long = "长".repeat(consolidate::ENTRY_CHARS + 1);
+        llm.set_reply(&format!(
+            r#"{{"expressions": [], "memories": [{{"target":"memory","text":"约好下周日晚上一起复盘第七期","basis":"agreed"}},{{"target":"memory","text":"{long}","basis":"stated"}}]}}"#
+        ));
+        let out = rt.learn_batch(session, 0, &lc).await.unwrap();
+        assert!(out.contains("记忆候选 1 条"), "超长候选整条丢弃：{out}");
+        let cands = rt.store().memory_candidates().await.unwrap();
+        assert_eq!(cands.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["约好下周日晚上一起复盘第七期"]);
+        assert!(ckpt().await.is_some(), "成功后推进进度");
+        let today = rt.kit().persona.date_label(jiff::Timestamp::now().as_millisecond());
+        assert!(llm.bodies.lock().unwrap().last().unwrap().contains(&today), "对话按日期分段交给学习器");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

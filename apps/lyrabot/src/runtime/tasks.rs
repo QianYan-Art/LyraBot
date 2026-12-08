@@ -319,106 +319,14 @@ fn gc_dir(dir: &std::path::Path, max_age: Duration, keep: &HashSet<PathBuf>) -> 
 #[cfg(test)]
 mod tests {
     use super::{gc_dir, quota_exhausted};
+    use crate::runtime::test_support::{FakeLlm, test_runtime};
     use lyrabot_llm::{ErrorKind, LlmError};
-
-    /// 极简本地模型服务：每个连接都按当前 `status` 回一个固定 JSON 错误，记录收到的请求体。
-    fn fake_llm(status: std::sync::Arc<std::sync::atomic::AtomicU16>, bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut reader = BufReader::new(stream);
-                let mut len = 0;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body = vec![0; len];
-                let _ = reader.read_exact(&mut body);
-                bodies.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
-                let code = status.load(std::sync::atomic::Ordering::SeqCst);
-                let payload = if code == 429 {
-                    r#"{"error":{"type":"exceeded_current_quota_error","message":"You've reached your 5-hour usage limit."}}"#
-                } else {
-                    r#"{"error":{"message":"bad request"}}"#
-                };
-                let resp = format!(
-                    "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                let _ = reader.get_mut().write_all(resp.as_bytes());
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    /// 指向本地假模型服务的最小运行时，返回运行时与其数据目录（测试结束后删除）。
-    async fn test_runtime(base: &str, tag: &str) -> (std::sync::Arc<crate::runtime::Runtime>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("lyrabot-rt-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let key = dir.join("k.key");
-        std::fs::write(&key, "test-key").unwrap();
-        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/persona");
-        let slash = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
-        let toml = format!(
-            r#"
-[paths]
-data_dir = '{}'
-[llm]
-default_provider = "p"
-[llm.providers.p]
-base_url = "{base}"
-key_file = '{}'
-transport = "chat_completions"
-[llm.providers.p.models.m]
-context_length = 8192
-video = true
-[llm.providers.p.models.v]
-context_length = 8192
-video = true
-[llm.providers.p.models."kimi-for-coding"]
-context_length = 8192
-[persona]
-provider = "p"
-model = "m"
-effort = "low"
-assets_dir = '{}'
-[persona.keepalive]
-interval_minutes = 1
-max_count = 9
-[tools]
-video_model = "v"
-[orchestra]
-provider = "p"
-default_model = "m"
-default_effort = "low"
-worker_prompt = '{}'
-"#,
-            slash(&dir),
-            slash(&key),
-            slash(&assets),
-            slash(&assets.join("../agents/worker.md")),
-        );
-        let cfg_path = dir.join("lyrabot.toml");
-        std::fs::write(&cfg_path, toml).unwrap();
-        let rt = std::sync::Arc::new(crate::runtime::Runtime::open(lyrabot_config::ConfigHandle::open(&cfg_path).unwrap()).await.unwrap());
-        (rt, dir)
-    }
 
     #[tokio::test]
     async fn keepalive_stops_on_quota_and_persona_delegates_video() {
-        use std::sync::atomic::{AtomicU16, Ordering};
-        let status = std::sync::Arc::new(AtomicU16::new(429));
-        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let base = fake_llm(status.clone(), bodies.clone());
-        let (rt, dir) = test_runtime(&base, "ka").await;
+        use std::sync::atomic::Ordering;
+        let llm = FakeLlm::start(429);
+        let (rt, dir) = test_runtime(&llm.base, "ka").await;
         let due = || std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120));
 
         // 主对话：代看可用时即使主模型支持视频也不内联；video_model 失效（如重载后）时退回按主模型能力处理
@@ -433,14 +341,14 @@ worker_prompt = '{}'
         rt.state().last_llm_at = due();
         rt.keepalive_if_due().await;
         assert_eq!(rt.state().keepalive_count, 9);
-        let sent = bodies.lock().unwrap().len();
+        let sent = llm.bodies.lock().unwrap().len();
         assert_eq!(sent, 1, "额度错误不应重试");
         rt.state().last_llm_at = due();
         rt.keepalive_if_due().await;
-        assert_eq!(bodies.lock().unwrap().len(), sent, "本轮已结束，不再发保活");
+        assert_eq!(llm.bodies.lock().unwrap().len(), sent, "本轮已结束，不再发保活");
 
         // 用户再说话后计数清零；普通失败只计一次，等下一个间隔
-        status.store(400, Ordering::SeqCst);
+        llm.status.store(400, Ordering::SeqCst);
         {
             let mut st = rt.state();
             st.keepalive_count = 0;
@@ -449,12 +357,12 @@ worker_prompt = '{}'
         rt.keepalive_if_due().await;
         assert_eq!(rt.state().keepalive_count, 1);
         // 保活请求与正式请求同样剥离视频
-        assert!(bodies.lock().unwrap().iter().all(|b| !b.contains("video_url")));
+        assert!(llm.bodies.lock().unwrap().iter().all(|b| !b.contains("video_url")));
 
         // 回复被平台暂存后，下一轮如实告诉主对话角色，且只提醒一次
         rt.mark_undelivered();
         let _ = rt.run_persona_turn(vec![lyrabot_core::Message::user("你查了吗")], tokio_util::sync::CancellationToken::new()).await;
-        assert!(bodies.lock().unwrap().last().unwrap().contains("没能及时送到"), "下一轮应带上未送达提醒");
+        assert!(llm.bodies.lock().unwrap().last().unwrap().contains("没能及时送到"), "下一轮应带上未送达提醒");
         assert!(rt.state().undelivered_since.is_none(), "提醒后清空");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -462,14 +370,12 @@ worker_prompt = '{}'
     #[tokio::test]
     async fn drain_runs_buffered_input_before_exit() {
         // 命令行 stdin 读到 EOF 时，去抖缓冲里的最后一句必须先跑完一轮再退出，而不是一条请求都不发就丢掉
-        let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(400));
-        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let base = fake_llm(status, bodies.clone());
-        let (rt, dir) = test_runtime(&base, "drain").await;
+        let llm = FakeLlm::start(400);
+        let (rt, dir) = test_runtime(&llm.base, "drain").await;
         rt.clone().attach(std::sync::Arc::new(lyrabot_platform::cli::CliPlatform::new(false)));
         rt.state().pending.push(lyrabot_core::Message::user("你好"));
         rt.drain(std::time::Duration::from_secs(20)).await;
-        assert!(bodies.lock().unwrap().iter().any(|b| b.contains("你好")), "缓冲的输入应发出请求");
+        assert!(llm.bodies.lock().unwrap().iter().any(|b| b.contains("你好")), "缓冲的输入应发出请求");
         let st = rt.state();
         assert!(st.phase == crate::runtime::Phase::Idle && !st.has_work(), "drain 返回时应已空闲且无待处理内容");
         drop(st);

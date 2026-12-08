@@ -359,45 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn switches_persona_session_and_keeps_snapshot() {
-        let dir = std::env::temp_dir().join(format!("lyrabot-rt-sw-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let key_path = dir.join("k.key");
-        std::fs::write(&key_path, "test-key").unwrap();
-        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/persona");
-        let cfg_toml = format!(
-            r#"
-[paths]
-data_dir = '{}'
-[llm]
-default_provider = "p"
-[llm.providers.p]
-base_url = "http://127.0.0.1:9"
-key_file = '{}'
-transport = "chat_completions"
-[llm.providers.p.models.m]
-context_length = 8192
-[llm.providers.p.models."kimi-for-coding"]
-context_length = 8192
-[persona]
-provider = "p"
-model = "m"
-effort = "low"
-assets_dir = '{}'
-[orchestra]
-provider = "p"
-default_model = "m"
-default_effort = "low"
-worker_prompt = '{}'
-"#,
-            dir.display().to_string().replace('\\', "/"),
-            key_path.display().to_string().replace('\\', "/"),
-            assets.display().to_string().replace('\\', "/"),
-            assets.join("../agents/worker.md").display().to_string().replace('\\', "/"),
-        );
-        let cfg_path = dir.join("lyrabot.toml");
-        std::fs::write(&cfg_path, cfg_toml).unwrap();
-        let rt = std::sync::Arc::new(super::Runtime::open(lyrabot_config::ConfigHandle::open(&cfg_path).unwrap()).await.unwrap());
+        let (rt, dir) = crate::runtime::test_support::test_runtime("http://127.0.0.1:9", "sw").await;
         let s1 = rt.session();
         rt.store().kv_set(&super::kv_snapshot(s1), "S2_FIRST").await.unwrap();
 

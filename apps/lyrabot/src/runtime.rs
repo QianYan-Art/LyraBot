@@ -28,6 +28,8 @@ use tokio_util::sync::CancellationToken;
 mod commands;
 mod learning;
 mod tasks;
+#[cfg(test)]
+mod test_support;
 
 const KV_PERSONA_SESSION: &str = "persona_session";
 const KV_LEARN_ENABLED: &str = "learn:enabled";
