@@ -64,8 +64,15 @@ impl FakeLlm {
 
 /// 指向 `base` 的最小运行时，返回运行时与其数据目录（测试结束后由调用方删除）。
 pub(crate) async fn test_runtime(base: &str, tag: &str) -> (Arc<crate::runtime::Runtime>, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("lyrabot-rt-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let prefix = format!("lyrabot-rt-{tag}-");
+    let dir = std::env::temp_dir().join(format!("{prefix}{}", std::process::id()));
+    // Windows 上运行时还开着数据库，测试结尾删不掉自己的目录；这里清掉之前几次运行留下的（那些进程已退出、文件已释放）
+    for e in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let rest = e.file_name().to_string_lossy().strip_prefix(&prefix).map(str::to_owned);
+        if rest.is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
     std::fs::create_dir_all(&dir).unwrap();
     let key = dir.join("k.key");
     std::fs::write(&key, "test-key").unwrap();
