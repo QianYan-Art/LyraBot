@@ -382,6 +382,39 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn report(mail: i64, question: Option<&str>) -> lyrabot_orchestra::WorkerReport {
+        lyrabot_orchestra::WorkerReport {
+            mail,
+            id: 7,
+            title: "查发件队列".into(),
+            kind: lyrabot_orchestra::WorkerKind::Specialist("ops".into()),
+            status: if question.is_some() { lyrabot_orchestra::WorkerStatus::Waiting } else { lyrabot_orchestra::WorkerStatus::Done },
+            summary: "队列里有 2 条待发".into(),
+            question: question.map(str::to_owned),
+            media: vec![std::path::PathBuf::from("a.png")],
+            notify: lyrabot_orchestra::Notify::Relay,
+            elapsed_s: 12,
+        }
+    }
+
+    #[test]
+    fn worker_question_is_relayed_for_the_persona_to_ask() {
+        let mut st = crate::runtime::State::default();
+        // 执行者要用户拍板：问题单独标出，并要求主对话角色问清后用 agent_ctl continue 交回
+        assert!(crate::runtime::Runtime::queue_report(&mut st, report(5, Some("要不要清空这 2 条？")), "小明"));
+        let text = st.mail[0].msg.text();
+        assert!(text.starts_with("〔后台结果：专员 ops（#7「查发件队列」）等待决定，用时 12 秒〕\n队列里有 2 条待发"), "{text}");
+        assert!(text.contains("〔需要小明决定〕要不要清空这 2 条？"), "{text}");
+        assert!(text.contains("不是小明的新消息") && text.contains("agent_ctl continue"), "{text}");
+        assert_eq!(st.relay_media, [std::path::PathBuf::from("a.png")], "附带的图片随这一轮发出");
+        // 同一封信不重复入队（重启装载与通道推送可能各来一次）
+        assert!(!crate::runtime::Runtime::queue_report(&mut st, report(5, None), "小明"));
+        // 没有问题时不要求续接
+        assert!(crate::runtime::Runtime::queue_report(&mut st, report(6, None), "小明"));
+        let plain = st.mail[1].msg.text();
+        assert!(!plain.contains("决定") && !plain.contains("agent_ctl"), "{plain}");
+    }
+
     #[test]
     fn only_quota_errors_stop_keepalive() {
         let quota = LlmError::from_status(429, r#"{"error":{"type":"exceeded_current_quota_error"}}"#, None);

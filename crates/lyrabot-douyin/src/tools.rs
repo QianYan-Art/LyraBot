@@ -309,3 +309,43 @@ mod tests {
         assert!(validate(&json!({"action": "covers", "release_id": "ep02", "times": []})).is_err());
     }
 }
+
+/// 专员的抖音工具经真实 socket 与假服务往返（只在 Linux 上编译运行）。
+#[cfg(all(test, unix))]
+mod service_tests {
+    use super::DouyinContent;
+    use crate::service_tests::{actions, fake_service};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn content_tool_maps_plan_ids_and_rejects_unsafe_replies() {
+        let token = "e".repeat(32);
+        let t = token.clone();
+        let (d, seen, dir) = fake_service("tool", Arc::new(move |r: &Value| match r["action"].as_str() {
+            Some("prepare") => json!({"ok": true, "state": "ready", "message": "已准备", "plan": {"token": t, "title": "第七栞"}}),
+            Some("stage") => json!({"ok": true, "state": "editor_ready", "message": "预览就绪"}),
+            _ => json!({"ok": true, "state": "ready", "message": "文件在 /var/lib/lyrabot-douyin/releases"}),
+        }));
+        let tool = DouyinContent::new(d);
+        let call = |args: Value| tool.run(args);
+
+        // prepare：模型只看到 plan_id，看不到服务内部的 token 字段
+        let out = call(json!({"action": "prepare", "release_id": "ep07", "cover_id": "f".repeat(64)})).await.unwrap();
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v["plan"]["plan_id"], token);
+        assert!(v["plan"].get("token").is_none());
+        // stage：plan_id 换回服务要的 token
+        call(json!({"action": "stage", "plan_id": token})).await.unwrap();
+        assert_eq!(seen.lock().unwrap()[1], json!({"action": "stage", "token": token}));
+        // 参数不合法、要求发布、纯本地动作：都不碰服务
+        assert!(call(json!({"action": "stage", "plan_id": "短"})).await.is_err());
+        assert!(call(json!({"action": "publish", "token": token})).await.unwrap_err().contains("你不能调用发布"));
+        assert!(call(json!({"action": "cover_sources"})).await.unwrap().text.contains("cover_sources"));
+        assert_eq!(actions(&seen), ["prepare", "stage"]);
+        // 服务回传本地路径：整体拒收，路径不进入模型上下文
+        let err = call(json!({"action": "list"})).await.unwrap_err();
+        assert!(!err.contains("/var/lib"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

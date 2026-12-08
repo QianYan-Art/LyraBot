@@ -510,3 +510,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&lib_dir);
     }
 }
+
+/// 经真实 Unix socket 与假抖音服务往返（只在 Linux 上编译运行；Windows 本机交叉编译后在 WSL 里执行）。
+#[cfg(all(test, unix))]
+pub(crate) mod service_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    pub(crate) type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
+
+    /// 假服务：每个连接读一行请求，按 `request.action` 回一行 JSON，并记下收到的 request。
+    pub(crate) fn fake_service(tag: &str, respond: Responder) -> (Arc<Douyin>, Arc<Mutex<Vec<Value>>>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lyrabot-dysvc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(req["request"].clone());
+                let mut out = serde_json::to_vec(&respond(&req["request"])).unwrap();
+                out.push(b'\n');
+                w.write_all(&out).await.unwrap();
+            }
+        });
+        let d = Douyin::new(&lyrabot_config::DouyinConfig { socket: sock, saved_covers_dir: dir.join("saved"), cache_dir: dir.join("cache") });
+        (d, seen, dir)
+    }
+
+    pub(crate) fn actions(seen: &Mutex<Vec<Value>>) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|r| r["action"].as_str().unwrap_or_default().to_owned()).collect()
+    }
+
+    async fn run(i: Intercept) -> (String, Outcome) {
+        match i {
+            Intercept::Handled { notice, work: Some(w) } => (notice, w.await),
+            _ => panic!("应被程序接管并在后台执行"),
+        }
+    }
+
+    const JOB: &str = "0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn bare_confirm_publishes_the_only_preview_and_cleans_up() {
+        let token = "A".repeat(31) + "-";
+        let t = token.clone();
+        let (d, seen, dir) = fake_service("one", Arc::new(move |r: &Value| match r["action"].as_str() {
+            Some("staged") => json!({"ok": true, "state": "ready", "message": "x", "staged": [{"plan_id": t, "release_id": "ep07"}]}),
+            Some("publish") => json!({"ok": true, "state": "in_progress", "message": "提交中", "job": {"job_id": JOB, "release_id": "ep07"}}),
+            _ => json!({"ok": true, "state": "published", "message": "已发布", "job": {"job_id": JOB, "release_id": "ep07", "retention": {"state": "done"}}}),
+        }));
+        std::fs::create_dir_all(dir.join("saved/ep07")).unwrap();
+        let (_, out) = run(d.intercept("确认发布", &[])).await;
+        assert_eq!(actions(&seen), ["staged", "publish", "job"]);
+        assert_eq!(seen.lock().unwrap()[1]["token"], token, "提交的正是唯一那个预览");
+        let note = out.persona_note.unwrap();
+        assert!(note.contains("已确认提交发布") && note.contains("删除原片和该期封面") && note.contains("封面成品已删除"), "{note}");
+        assert!(!dir.join("saved/ep07").exists(), "制作目录里该期成品已清理");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn bare_confirm_with_several_previews_submits_nothing() {
+        let (d, seen, dir) = fake_service("many", Arc::new(|_: &Value| {
+            json!({"ok": true, "state": "ready", "message": "x", "staged": [{"plan_id": "a".repeat(32), "release_id": "ep07"}, {"plan_id": "b".repeat(32), "release_id": "ep08"}]})
+        }));
+        let (_, out) = run(d.intercept("确认发布", &[])).await;
+        assert_eq!(actions(&seen), ["staged"], "不提交任何发布");
+        assert!(out.user_notice.unwrap().contains(&format!("ep08：确认发布 {}", "b".repeat(32))));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn publish_with_sms_verification_never_leaks_the_code() {
+        let token = "c".repeat(32);
+        let (d, seen, dir) = fake_service("sms", Arc::new(|r: &Value| match r["action"].as_str() {
+            Some("publish") => json!({"ok": true, "state": "verification_required", "message": "需要验证", "job": {"job_id": JOB, "release_id": "ep07"}}),
+            Some("verification_request_sms") => json!({"ok": true, "state": "ready", "message": "已发码", "job": {"job_id": JOB}}),
+            Some("verification_submit") => json!({"ok": true, "state": "in_progress", "message": "验证中", "verification_submitted": true}),
+            _ => json!({"ok": true, "state": "published", "message": "已发布", "job": {"job_id": JOB, "release_id": "ep07", "retention": {"state": "done", "covers_kept_for": ["ep08"]}}}),
+        }));
+        // 无关的六位数字在发码前照常交给主对话角色
+        assert!(matches!(d.intercept("123456", &[]), Intercept::Pass));
+        let (_, out) = run(d.intercept(&format!("确认发布 {token}"), &[])).await;
+        assert!(out.persona_note.unwrap().contains("程序已请求发码"));
+        let (notice, out) = run(d.intercept(" 654321 ", &[])).await;
+        assert!(notice.contains("已安全接收"));
+        assert_eq!(actions(&seen), ["publish", "verification_request_sms", "verification_submit", "job"]);
+        assert_eq!(seen.lock().unwrap()[2]["code"], "654321");
+        let (user, note) = (out.user_notice.unwrap(), out.persona_note.unwrap());
+        assert!(user.contains("已确认提交发布") && note.contains("仍被 ep08 的配对引用"), "{note}");
+        assert!(!user.contains("654321") && !note.contains("654321"), "验证码不进入回执或主对话");
+        // 发布完成后收码窗口关闭：再发数字照常交给主对话角色
+        assert!(matches!(d.intercept("111111", &[]), Intercept::Pass));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn invalid_service_reply_is_reported_as_unknown_without_retry() {
+        let token = "d".repeat(32);
+        let (d, seen, dir) = fake_service("bad", Arc::new(|_: &Value| json!({"ok": true, "state": "published", "message": "x", "cookie": "y"})));
+        let (_, out) = run(d.intercept(&format!("确认发布 {token}"), &[])).await;
+        assert_eq!(actions(&seen), ["publish"], "写请求不重发");
+        assert!(out.persona_note.unwrap().contains("操作结果未知"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

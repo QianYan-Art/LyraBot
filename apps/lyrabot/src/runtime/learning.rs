@@ -585,4 +585,41 @@ mod tests {
         assert!(llm.bodies.lock().unwrap().last().unwrap().contains(&today), "对话按日期分段交给学习器");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// /learn 的开关、总览、列表与按编号删除。
+    #[tokio::test]
+    async fn learn_commands_list_forget_and_toggle() {
+        use lyrabot_command::LearnScope;
+        let (rt, dir) = test_runtime("http://127.0.0.1:9", "learncmd").await;
+        let run = |cmd| {
+            let rt = rt.clone();
+            async move { rt.learn_command(cmd).await.unwrap() }
+        };
+        rt.write_memory("user", &["喜欢猫".to_owned()]).unwrap();
+        rt.write_memory("memory", &["甲".to_owned(), "乙".to_owned()]).unwrap();
+        rt.store().add_memory_candidates(vec![("user".into(), "住在杭州".into(), "stated".into())]).await.unwrap();
+
+        let ov = run(LearnCmd::Overview).await;
+        assert!(ov.contains("自动学习：开启") && ov.contains("2 条（2/2000 字）") && ov.contains("待整理的记忆候选 1 条") && ov.contains("还没有整理过"), "{ov}");
+        let list = run(LearnCmd::List(LearnScope::Memory)).await;
+        assert!(list.contains("u1 喜欢猫") && list.contains("m2 乙"), "{list}");
+        assert!(run(LearnCmd::List(LearnScope::Expressions)).await.contains("还没有学到任何说法"));
+
+        // 按编号删除：删对那一条；越界与不存在的说法只提示
+        assert!(run(LearnCmd::Forget("m1".into())).await.contains("已删除记忆 m1"));
+        assert_eq!(rt.read_memory().unwrap()["memory"], ["乙"]);
+        assert!(run(LearnCmd::Forget("m5".into())).await.contains("里没有 m5"));
+        assert!(run(LearnCmd::Forget("12".into())).await.contains("没有说法 #12"));
+        assert_eq!(rt.read_memory().unwrap()["memory"], ["乙"]);
+        assert!(run(LearnCmd::Undo).await.contains("没有可撤销的整理"));
+
+        // 暂停后后台学习不再执行，手动 /learn now 不受影响
+        assert!(run(LearnCmd::Off).await.contains("自动学习已暂停"));
+        assert!(!rt.learning_enabled().await.unwrap());
+        assert!(run(LearnCmd::Overview).await.contains("自动学习：暂停"));
+        assert_eq!(rt.learn_once(false).await.unwrap(), None);
+        assert!(run(LearnCmd::On).await.contains("自动学习已开启"));
+        assert!(rt.learning_enabled().await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

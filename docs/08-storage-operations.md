@@ -58,4 +58,5 @@
 - 代码疑难问题可在终端调用本机 `codex` CLI 做只读 debug 分析；结论需回到代码和测试中验证。
 - 开发检查与 CI 一致：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；抖音服务另在 `ops/douyin` 下跑 `python -m unittest test_staged test_retention`。覆盖率可选用 `cargo llvm-cov --workspace --summary-only` 查看（2026-12-08 为行覆盖约 80%，主程序运行时最低）。
 - 运行时级测试共用 `apps/lyrabot/src/runtime/test_support.rs`：本地假模型服务（可回错误或一段流式正文）加指向它的最小运行时，记忆整理、启动补写、撤销与学习器都经它走真实数据库和记忆文件；新测试复用它，不要再复制一份配置。
+- 抖音的 Unix socket 往返测试（`lyrabot-douyin` 的 `service_tests`：只发“确认发布”、短信验证、无效响应、专员工具的计划号映射与响应净化）只在 Linux 上编译。Windows 本机用 `cargo-zigbuild test --no-run -p lyrabot-douyin --target x86_64-unknown-linux-gnu.2.36` 交叉编译，再在 WSL 里运行输出的测试程序，不需要在 WSL 里装 Rust。
 - 不提交、不推送，除非用户当次授权；secret 文件全部被 `.gitignore` 排除。

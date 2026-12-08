@@ -358,6 +358,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_effort_stop_and_status_commands() {
+        use lyrabot_command::Command;
+        let (rt, dir) = crate::runtime::test_support::test_runtime("http://127.0.0.1:9", "cmd").await;
+        let cur = || async { rt.store().session(rt.session()).await.unwrap() };
+
+        // 不在目录里的模型：拒绝且不改会话
+        let bad = rt.command(Command::Model(Some("nope".into()))).await.unwrap();
+        assert!(bad.starts_with("⚠️") && bad.contains("nope"), "{bad}");
+        assert_eq!(cur().await.model, "m");
+        let list = rt.command(Command::Model(None)).await.unwrap();
+        assert!(list.contains("m（当前）") && list.contains("kimi-for-coding"), "{list}");
+        let ok = rt.command(Command::Model(Some("v".into()))).await.unwrap();
+        assert!(ok.contains("已切换为 v"), "{ok}");
+        let eff = rt.command(Command::Effort(Some(lyrabot_core::Effort::High))).await.unwrap();
+        assert!(eff.contains("思考等级已切换为 high"), "{eff}");
+        let s = cur().await;
+        assert_eq!((s.model.as_str(), s.effort.as_str()), ("v", "high"));
+        let st = rt.command(Command::Status).await.unwrap();
+        assert!(st.contains(&format!("#{}｜空闲", s.id)) && st.contains("v｜思考 high") && st.contains("/ 8.2k token"), "{st}");
+
+        // /stop：没有东西时如实说；有待合并的消息时清掉
+        assert!(rt.command(Command::Stop).await.unwrap().starts_with("💤"));
+        rt.state().pending.push(lyrabot_core::Message::user("等等"));
+        assert!(rt.command(Command::Stop).await.unwrap().contains("已停止"));
+        assert!(rt.state().pending.is_empty());
+
+        // 回复进行中不能手动压缩
+        rt.state().phase = super::Phase::Generating;
+        assert!(rt.command(Command::Compact).await.unwrap().contains("正在回复中"));
+        rt.state().phase = super::Phase::Idle;
+
+        // 重新加载配置与人格资产
+        assert!(rt.command(Command::Reload).await.unwrap().contains("已重新加载"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn gc_sessions_and_agent_detail_commands() {
+        use lyrabot_command::{AgentAction, AgentCmd, Command};
+        use lyrabot_store::{EntryKind, NewSession, SessionKind, SessionStatus};
+        let (rt, dir) = crate::runtime::test_support::test_runtime("http://127.0.0.1:9", "gc").await;
+        let store = rt.store();
+        let cur = rt.session();
+        let worker = |name: &str| NewSession { kind: Some(SessionKind::Worker), name: Some(name.into()), model: "m".into(), effort: "low".into(), ..Default::default() };
+
+        // /agent：不存在、主对话会话都给出提示；后台任务显示最近一条回复
+        let w = store.create_session(worker("整理邮件")).await.unwrap();
+        store.append(w, EntryKind::Message, serde_json::to_value(lyrabot_core::Message::assistant("邮件已归档 3 封")).unwrap(), 0).await.unwrap();
+        let show = |id| Command::Agent(AgentCmd::Task { id, action: AgentAction::Show });
+        assert!(rt.command(show(9999)).await.unwrap().contains("没有后台任务 #9999"));
+        assert!(rt.command(show(cur)).await.unwrap().contains("不是后台任务"));
+        let d = rt.command(show(w)).await.unwrap();
+        assert!(d.contains("整理邮件") && d.contains("邮件已归档 3 封") && d.contains("已归档"), "{d}");
+
+        // /sessions 标出当前会话；/gc 清理已结束的主对话会话与已归档的后台任务
+        assert!(rt.command(Command::Sessions(None)).await.unwrap().contains(&format!("#{cur} 当前")));
+        let old = store.create_session(NewSession { kind: Some(SessionKind::Persona), model: "m".into(), effort: "low".into(), ..Default::default() }).await.unwrap();
+        store.update_session(old, None, None, Some(SessionStatus::Closed)).await.unwrap();
+        store.update_session(w, None, None, Some(SessionStatus::Archived)).await.unwrap();
+        // /gc 0 清理“结束早于此刻”的会话：等过这一毫秒
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let gc = rt.command(Command::Gc(Some(0))).await.unwrap();
+        assert!(gc.contains("删除会话 2 个"), "{gc}");
+        assert!(store.session(old).await.is_err() && store.session(w).await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn switches_persona_session_and_keeps_snapshot() {
         let (rt, dir) = crate::runtime::test_support::test_runtime("http://127.0.0.1:9", "sw").await;
         let s1 = rt.session();

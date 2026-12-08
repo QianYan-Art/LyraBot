@@ -157,7 +157,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-抖音服务的 Python 测试在 `ops/douyin` 下运行：`python -m unittest test_staged test_retention`（需要 Pillow；Windows 另需 `tzdata`）。
+抖音客户端与假服务的 socket 往返测试只在 Linux 上编译（Windows 可交叉编译后在 WSL 里运行，见 `docs/08-storage-operations.md` 第 4 节）。抖音服务的 Python 测试在 `ops/douyin` 下运行：`python -m unittest test_staged test_retention`（需要 Pillow；Windows 另需 `tzdata`）。
 
 查看测试覆盖率（可选，需先 `rustup component add llvm-tools-preview` 并 `cargo install cargo-llvm-cov`）：
 
