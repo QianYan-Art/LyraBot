@@ -234,10 +234,8 @@ impl Runtime {
         // 在平台接入、定时任务启动之前：把上次被中断的任务转成汇报，并装载所有未确认的汇报
         let recovered = rt.sup.recover().await.map_err(anyhow::Error::msg).context("恢复被中断的后台任务")?;
         // 上次记忆整理若在写文件途中退出，补写完整（修订已记下）
-        if let Some(rev) = rt.store.last_memory_revision().await?
-            && rt.finish_interrupted_consolidation(&rev)?
-        {
-            tracing::warn!(revision = rev.id, "补写了上次中断的记忆整理");
+        if let Some(rev) = rt.repair_interrupted_consolidation().await? {
+            tracing::warn!(revision = rev, "补写了上次中断的记忆整理");
         }
         let mail = rt.store.pending_mail().await?;
         {

@@ -15,6 +15,15 @@ const CONSOLIDATE_AFTER_MS: i64 = 86_400_000;
 const MAX_PARSE_FAILURES: u32 = 3;
 /// 最近一次学习/整理的结果（时间与说明），在 `/learn` 总览中展示。
 const KV_LEARN_LAST: &str = "learn_last";
+/// 已完整写入记忆文件的最大修订号。启动补写只针对比它新的修订：只比文件内容的话，
+/// 人工把文件改回整理前的样子会被误判成“写到一半”，重启后又被覆盖（2026-12-08 线上发生过）。
+const KV_REV_APPLIED: &str = "learn:rev_applied";
+
+/// 启动时是否要对最近一次修订做补写检查：只有它比“已写完”的记录更新时才需要。
+/// 没有记录（本机制上线前的修订）一律视为已写完，不再按内容猜测。
+fn needs_repair_check(rev_id: i64, applied: Option<i64>) -> bool {
+    applied.is_some_and(|a| rev_id > a)
+}
 
 pub(super) fn kv_learn_fail(session: SessionId) -> String {
     format!("learn_fail:{session}")
@@ -76,9 +85,18 @@ impl Runtime {
         Ok(())
     }
 
-    /// 启动时调用：上次整理在写文件途中退出时（修订已记下，文件停在整理前或只写了一半），把整理结果补写完整。
+    /// 启动时调用：最近一次修订比“已写完”的记录新时，检查并补写；之后把它记为已写完。返回补写的修订号。
+    pub(super) async fn repair_interrupted_consolidation(&self) -> Result<Option<i64>> {
+        let Some(rev) = self.store.last_memory_revision().await? else { return Ok(None) };
+        let applied = self.store.kv_get(KV_REV_APPLIED).await?.and_then(|s| s.parse().ok());
+        let repaired = needs_repair_check(rev.id, applied) && self.finish_interrupted_consolidation(&rev)?;
+        self.store.kv_set(KV_REV_APPLIED, &rev.id.to_string()).await?;
+        Ok(repaired.then_some(rev.id))
+    }
+
+    /// 上次整理在写文件途中退出时（修订已记下，文件停在整理前或只写了一半），把整理结果补写完整。
     /// 只在每个文件都等于整理前或整理后时才动手；文件被手动改过则不碰。返回是否补写。
-    pub(super) fn finish_interrupted_consolidation(&self, rev: &lyrabot_store::MemoryRevision) -> Result<bool> {
+    fn finish_interrupted_consolidation(&self, rev: &lyrabot_store::MemoryRevision) -> Result<bool> {
         let before: BTreeMap<String, String> = serde_json::from_str(&rev.before)?;
         let after: BTreeMap<String, String> = serde_json::from_str(&rev.after)?;
         let current = self.read_memory()?;
@@ -275,6 +293,7 @@ impl Runtime {
                 return Err(e.context("写入记忆文件失败，已恢复原状"));
             }
         }
+        self.store.kv_set(KV_REV_APPLIED, &rev.to_string()).await?;
         Ok(Some(format!("整理了 {n} 条记忆候选：{}", tally(&out.changes))))
     }
 
@@ -433,6 +452,9 @@ impl Runtime {
             self.write_memory(name, &consolidate::entries(text))?;
         }
         self.store.delete_memory_revision(rev.id).await?;
+        // 修订号可能被下一次整理复用：把“已写完”退回到剩下的最新修订，复用的号仍会被检查
+        let left = self.store.last_memory_revision().await?.map_or(0, |r| r.id);
+        self.store.kv_set(KV_REV_APPLIED, &left.to_string()).await?;
         let changes: Vec<String> = rev.summary.lines().map(str::to_owned).collect();
         Ok(Card::new("✅", &format!("已撤销 {} 的整理", when(rev.created_at)))
             .item(tally(&changes))
@@ -443,7 +465,18 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{consolidate, tally};
+    use super::{consolidate, needs_repair_check, tally};
+
+    #[test]
+    fn startup_repair_only_checks_revisions_newer_than_applied() {
+        // 已写完的修订（含人工把文件改回旧样子之后重启）不再补写
+        assert!(!needs_repair_check(4, Some(4)));
+        assert!(!needs_repair_check(3, Some(4)), "撤销后剩下的旧修订");
+        // 写文件途中退出：修订已记下但没记为写完
+        assert!(needs_repair_check(5, Some(4)));
+        // 上线前的修订没有记录：不按内容猜测
+        assert!(!needs_repair_check(4, None));
+    }
 
     #[test]
     fn tally_counts_change_kinds() {
