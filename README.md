@@ -157,6 +157,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+抖音服务的 Python 测试在 `ops/douyin` 下运行：`python -m unittest test_staged test_retention`（需要 Pillow；Windows 另需 `tzdata`）。
+
+查看测试覆盖率（可选，需先 `rustup component add llvm-tools-preview` 并 `cargo install cargo-llvm-cov`）：
+
+```bash
+cargo llvm-cov --workspace --summary-only
+```
+
 ## 安全说明
 
 - 设计为**单用户**：QQ 只接受配置中唯一的 `allowed_users`；shell 工具除少数硬禁止外不审批，请只在你信任的环境运行。

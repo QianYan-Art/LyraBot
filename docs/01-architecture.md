@@ -64,7 +64,7 @@ QQ 官方 WS ──▶ │ platform::qq ─┐                                  
 | 错误 | thiserror（库）/ anyhow（二进制边界） | |
 | 取消 | tokio-util `CancellationToken` | 打断、停止、关停 |
 | 构建 | cargo-zigbuild → `x86_64-unknown-linux-gnu` | Windows 交叉编译，不在服务器编译 |
-| 测试 | cargo test + wiremock（HTTP 假服务） | 提示词渲染由断言测试覆盖 |
+| 测试 | cargo test + wiremock（HTTP 假服务） | 提示词渲染由断言测试覆盖；运行时级测试共用 `runtime/test_support.rs` 的本地假模型 |
 
 Release profile：`opt-level=3, lto="fat", codegen-units=1, strip=true, panic="unwind"`（保留 unwind，以便单个任务 panic 被 JoinHandle 隔离，不拖垮进程）。
 
