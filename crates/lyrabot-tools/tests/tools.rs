@@ -99,6 +99,27 @@ async fn shell_timeout_kills() {
 }
 
 #[tokio::test]
+async fn missing_program_is_reported_as_not_found() {
+    // fs_search 靠这个错误在没有 ripgrep 时退回 grep；启动包装层不能把它吞成一次普通的失败退出
+    let r = lyrabot_tools::util::exec("lyrabot-no-such-program", &[], None, &[], std::time::Duration::from_secs(5), &CancellationToken::new()).await;
+    assert_eq!(r.err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_timeout_kills_background_children() {
+    let d = tmp("pgkill");
+    let pid_file = d.join("pid");
+    let cmd = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
+    let out = shell(&d).call(ctx(), json!({"command": cmd, "timeout_s": 1})).await;
+    assert!(out.is_error && out.text.contains("超时"), "{}", out.text);
+    let pid = std::fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap().success();
+    assert!(!alive, "超时后后台启动的 sleep（pid {pid}）也应随进程组被终止");
+}
+
+#[tokio::test]
 async fn fs_write_patch_read() {
     let d = tmp("fs");
     let f = d.join("sub/a.txt").display().to_string();

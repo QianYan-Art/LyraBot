@@ -108,7 +108,8 @@ pub struct ExecOutput {
     pub elapsed: Duration,
 }
 
-/// 执行子进程：超时或取消时终止整个进程组（Unix 下以 setsid 启动，kill 负 pgid）。
+/// 执行子进程：超时或取消时终止整个进程组（Unix 下子进程自成进程组，kill 负 pgid）。
+/// 程序不存在时返回 `Err`（`NotFound`），调用方据此退回备选程序。
 pub async fn exec(
     program: &str,
     args: &[String],
@@ -118,18 +119,11 @@ pub async fn exec(
     cancel: &CancellationToken,
 ) -> std::io::Result<ExecOutput> {
     let started = Instant::now();
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    // 不经外部 setsid 程序包一层：那样即使目标程序不存在也能启动成功（setsid 以 127 退出），找不到程序的错误就丢了
     #[cfg(unix)]
-    let mut cmd = {
-        let mut c = Command::new("setsid");
-        c.arg(program).args(args);
-        c
-    };
-    #[cfg(not(unix))]
-    let mut cmd = {
-        let mut c = Command::new(program);
-        c.args(args);
-        c
-    };
+    cmd.process_group(0);
     if let Some(d) = workdir {
         cmd.current_dir(d);
     }
@@ -218,7 +212,7 @@ impl Drop for GroupGuard {
 #[cfg(unix)]
 async fn kill_group(pid: Option<u32>) {
     if let Some(pid) = pid {
-        // setsid 使子进程成为新会话与进程组的组长，pgid == pid
+        // process_group(0) 使子进程成为新进程组的组长，pgid == pid
         let _ = Command::new("kill").arg("-KILL").arg("--").arg(format!("-{pid}")).status().await;
     }
 }
