@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # LyraBot 服务器安装。以 root 运行；可重复执行，不覆盖已有的配置、记忆和数据。
 # 运行用户 lyrabot；抖音服务 lyrabot-douyin（需先存在其用户组）。
-# 用法：install.sh <暂存目录>（内含 lyrabot 二进制、persona/ agents/ skills/ tools/ docs/ memory_seed/、lyrabot.service、lyrabot.server.toml，可选 secrets/）
+# 用法：install.sh <暂存目录>（内含 lyrabot 二进制、persona/ agents/ skills/ tools/ docs/ report/ memory_seed/、lyrabot.service、lyrabot.server.toml，可选 secrets/）
+# report/ 为仓库 ops/report 下的 weekly_report.py 与 lyrabot-report.{service,timer}（运行周报，docs/08 第 5 节）。
 # docs/ 内为仓库 docs/*.md（00–09）、deploy.md（即 deploy/README.md）与 lyrabot.example.toml，供 lyrabot-docs 技能在服务器上读取。
 # 首次生成配置时可用环境变量 LYRABOT_QQ_APP_ID、LYRABOT_QQ_OWNER 填入 QQ 机器人 AppID 与主人 user_openid。
 set -euo pipefail
@@ -18,12 +19,12 @@ install -d -o root -g root -m 755 /opt/lyrabot /opt/lyrabot/bin
 install -d -o lyrabot -g lyrabot -m 750 /etc/lyrabot            # /provider 需要写回配置
 install -d -o lyrabot -g lyrabot -m 700 /etc/lyrabot/secrets
 install -d -o lyrabot -g lyrabot -m 750 /var/lib/lyrabot /var/lib/lyrabot/memory /var/lib/lyrabot/stickers /var/lib/lyrabot/media \
-  /var/lib/lyrabot/work /var/lib/lyrabot/workspace /var/log/lyrabot
+  /var/lib/lyrabot/work /var/lib/lyrabot/workspace /var/lib/lyrabot/reports /var/log/lyrabot
 
 # 3. 程序与资产（每次覆盖）
 install -o root -g root -m 755 "$STAGE/lyrabot" /opt/lyrabot/bin/lyrabot.new
 mv -f /opt/lyrabot/bin/lyrabot.new /opt/lyrabot/bin/lyrabot
-for d in persona agents skills tools docs; do
+for d in persona agents skills tools docs report; do
   rm -rf "/opt/lyrabot/$d"
   cp -r "$STAGE/$d" "/opt/lyrabot/$d"
 done
@@ -58,5 +59,8 @@ visudo -cf /etc/sudoers.d/lyrabot.tmp >/dev/null && mv -f /etc/sudoers.d/lyrabot
 
 # 8. systemd 单元（安装但不启动）
 install -o root -g root -m 644 "$STAGE/lyrabot.service" /etc/systemd/system/lyrabot.service
+# 运行周报的定时器只读汇总，随安装启用
+install -o root -g root -m 644 /opt/lyrabot/report/lyrabot-report.service /opt/lyrabot/report/lyrabot-report.timer /etc/systemd/system/
 systemctl daemon-reload
+systemctl enable --now lyrabot-report.timer
 echo "安装完成"

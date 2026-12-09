@@ -5,7 +5,8 @@
 | 路径 | 内容 | 属主 |
 |---|---|---|
 | `/opt/lyrabot/bin/lyrabot`（`lyrabot.prev` 为上一版） | 程序 | root |
-| `/opt/lyrabot/{persona,agents,skills,tools,docs}` | 人格资产、执行者提示、技能、邮件 helper、项目文档（供 lyrabot-docs 技能读取） | root（只读） |
+| `/opt/lyrabot/{persona,agents,skills,tools,docs,report}` | 人格资产、执行者提示、技能、邮件 helper、项目文档（供 lyrabot-docs 技能读取）、运行周报脚本与单元 | root（只读） |
+| `/var/lib/lyrabot/reports` | 运行周报、状态与记忆快照（`docs/08-storage-operations.md` 第 5 节） | lyrabot（0750） |
 | `/etc/lyrabot/lyrabot.toml` | 配置（`/provider` 会写回，故目录属运行用户） | lyrabot 640 |
 | `/etc/lyrabot/secrets/` | kimi、元宝、生图、grok、QQ、Komari、邮件 SSH key 与配置 | lyrabot 600 |
 | `/var/lib/lyrabot/` | 运行用户家目录；数据库（`lyrabot.db`）、记忆、表情包、媒体、工作目录、制作目录 `workspace/starlibrary_covers` | lyrabot |
@@ -27,7 +28,7 @@
 ## 统一基线（本地 = GitHub = 服务器）
 
 - 只从**干净且已推送**的提交构建：`git status` 为空、`git push` 完成后再 `cargo zigbuild`。二进制内嵌构建提交（有未提交改动时带 `-dirty`）。
-- 部署时把同一提交的 `persona/ agents/ tools/ skills/` 与 `docs/`（`docs/*.md`、`deploy/README.md` 改名 `deploy.md`、`config/lyrabot.example.toml`）一并同步，并写入 `/opt/lyrabot/VERSION`。
+- 部署时把同一提交的 `persona/ agents/ tools/ skills/`、`ops/report/`（到 `/opt/lyrabot/report`）与 `docs/`（`docs/*.md`、`deploy/README.md` 改名 `deploy.md`、`config/lyrabot.example.toml`）一并同步，并写入 `/opt/lyrabot/VERSION`。
 - 核对：本地 `git rev-parse --short=12 HEAD`、GitHub `main`、服务器 `cat /opt/lyrabot/VERSION` 与 `lyrabot --version`（QQ 里 `/status` 首行）应为同一哈希。
 - 服务器专属的值（凭据、QQ 账号、提供方地址、抖音账号）只存在于 `/etc/lyrabot` 与 `/etc/lyrabot-douyin.env`，不进仓库。
 
@@ -41,6 +42,20 @@ ssh root@<server> 'chmod 755 /opt/lyrabot/bin/lyrabot.new && cp -a /opt/lyrabot/
 回退到上一版程序：`mv /opt/lyrabot/bin/lyrabot.prev /opt/lyrabot/bin/lyrabot && systemctl restart lyrabot`。
 
 只改人格资产或已有技能的正文时重新上传对应目录，然后在 QQ 发 `/reload`（S2 记忆快照在新会话或压缩后生效）；新增技能或改技能描述需重启。
+
+## 运行周报
+
+只读汇总脚本，每周一 09:00 生成，内容与管理方案见 `docs/08-storage-operations.md` 第 5 节。`install.sh` 会一并安装；已有服务器单独安装或更新时：
+
+```bash
+scp ops/report/{weekly_report.py,lyrabot-report.service,lyrabot-report.timer} root@<server>:/opt/lyrabot/report/   # 目录不存在时先 install -d -m 755 /opt/lyrabot/report
+ssh root@<server> 'chown -R root:root /opt/lyrabot/report && chmod 644 /opt/lyrabot/report/* \
+  && install -d -o lyrabot -g lyrabot -m 750 /var/lib/lyrabot/reports \
+  && install -m 644 /opt/lyrabot/report/lyrabot-report.{service,timer} /etc/systemd/system/ \
+  && systemctl daemon-reload && systemctl enable --now lyrabot-report.timer && systemctl start lyrabot-report.service'
+```
+
+只改了 `weekly_report.py` 时只需替换脚本，下次运行生效；改了单元文件要重新 `install` 并 `daemon-reload`。
 
 ## 升级 RTK
 

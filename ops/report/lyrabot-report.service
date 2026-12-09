@@ -1,0 +1,19 @@
+[Unit]
+Description=LyraBot weekly report (read-only summary, docs/08-storage-operations.md section 5)
+After=lyrabot.service
+
+[Service]
+Type=oneshot
+# 以 lyrabot 身份运行，只为这个进程附加 systemd-journal 组来读 lyrabot 的日志；lyrabot 服务本身不加入该组
+User=lyrabot
+Group=lyrabot
+SupplementaryGroups=systemd-journal
+UMask=0027
+ExecStart=/usr/bin/python3 -I /opt/lyrabot/report/weekly_report.py --config /etc/lyrabot/lyrabot.toml --out /var/lib/lyrabot/reports
+NoNewPrivileges=yes
+ProtectSystem=strict
+# 只写报告目录；数据库以只读方式打开，但 WAL 模式的读者仍要能写 -shm，所以放开整个数据目录
+ReadWritePaths=/var/lib/lyrabot
+PrivateTmp=yes
+Nice=10
+TimeoutStartSec=300

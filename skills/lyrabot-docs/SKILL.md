@@ -16,7 +16,7 @@ LyraBot（lyrabot）是用 Rust 构建的常驻个人 agent。回答关于系统
 | 派活、后台任务与专员、汇报投递、重启恢复 | `/opt/lyrabot/docs/05-orchestra.md` | `docs/05-orchestra.md` |
 | 内置工具、生图/语音/搜索/grok、看视频、抖音 | `/opt/lyrabot/docs/06-tools-plugins.md` | `docs/06-tools-plugins.md` |
 | QQ 收发与发件箱、聊天命令与输出排版 | `/opt/lyrabot/docs/07-platform-commands.md` | `docs/07-platform-commands.md` |
-| 数据库表、清理、运行与稳定性、构建部署 | `/opt/lyrabot/docs/08-storage-operations.md` | `docs/08-storage-operations.md` |
+| 数据库表、清理、运行与稳定性、构建部署、定期评估与周报 | `/opt/lyrabot/docs/08-storage-operations.md` | `docs/08-storage-operations.md` |
 | 还没做的事：待做方向、推迟、未采纳、未验证 | `/opt/lyrabot/docs/09-backlog.md` | `docs/09-backlog.md` |
 | 为什么选这个方案（关键决策与备选） | `/opt/lyrabot/docs/02-decisions.md` | `docs/02-decisions.md` |
 | 部署布局、更新与回退、切换记录 | `/opt/lyrabot/docs/deploy.md` | `deploy/README.md` |

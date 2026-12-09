@@ -1,0 +1,10 @@
+[Unit]
+Description=LyraBot weekly report, Monday 09:00 (server time zone Asia/Shanghai)
+
+[Timer]
+OnCalendar=Mon *-*-* 09:00:00
+# 停机错过的那次在开机后补跑
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -92,6 +92,7 @@ LyraBot/
 ├─ config/lyrabot.example.toml
 ├─ deploy/                        # systemd unit、服务器配置模板、安装脚本、部署说明
 ├─ ops/douyin/                    # 抖音服务源码
+├─ ops/report/                    # 运行周报脚本与 systemd 定时器（08 第 5 节）
 └─ docs/
 ```
 
