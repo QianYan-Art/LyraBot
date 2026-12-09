@@ -96,7 +96,7 @@
 - **服务器上**：
   - 直接看：`cat /var/lib/lyrabot/reports/latest.md`。
   - 立刻重新生成：`systemctl start lyrabot-report.service`，同一天重跑会覆盖当天那份。
-  - 只看不写：`sudo -u lyrabot -g lyrabot -G systemd-journal python3 -I /opt/lyrabot/report/weekly_report.py --dry-run`。这样不写报告、状态和快照，可加 `--days N` 改统计天数。
+  - 只看不写：root 运行 `python3 -I /opt/lyrabot/report/weekly_report.py --dry-run`。这样不写报告、状态和快照，可加 `--days N` 改统计天数；`--out` 指定报告目录，默认 `/var/lib/lyrabot/reports`。
 - 对照 `memory-snapshots` 找回某次手动修改前后的内容，用 `diff` 对比。需要恢复时，先停用学习（`/learn off`），恢复文件后再开启。
 
 ### 5.4 评估节奏
