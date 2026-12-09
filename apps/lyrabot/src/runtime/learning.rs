@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 /// 记忆候选攒到这个数量，或最早的候选超过一天时整理。
 const CONSOLIDATE_AT: usize = 5;
 const CONSOLIDATE_AFTER_MS: i64 = 86_400_000;
+/// 后台学习遇到额度用尽后暂停这么久再试：否则每分钟重试一次，额度窗口内日志被同一条失败刷满。
+const QUOTA_PAUSE: Duration = Duration::from_secs(30 * 60);
 /// 同一批对话的学习输出连续解析失败达到该次数后跳过这批（只推进进度，不衰减说法库）。
 const MAX_PARSE_FAILURES: u32 = 3;
 /// 最近一次学习/整理的结果（时间与说明），在 `/learn` 总览中展示。
@@ -128,13 +130,33 @@ impl Runtime {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                match self.learn_once(false).await {
-                    Ok(Some(msg)) => tracing::info!(%msg, "学习完成"),
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!(error = %e, "学习失败"),
-                }
+                self.learner_tick().await;
             }
         });
+    }
+
+    /// 后台学习的一次检查。额度用尽时只作记录并暂停 `QUOTA_PAUSE`，期间不再请求模型。
+    async fn learner_tick(&self) {
+        if self.learn_paused() {
+            return;
+        }
+        match self.learn_once(false).await {
+            Ok(Some(msg)) => tracing::info!(%msg, "学习完成"),
+            Ok(None) => {}
+            Err(e) if self.learn_paused() => tracing::info!(error = %e, "学习遇到额度用尽，暂停 30 分钟后再试"),
+            Err(e) => tracing::warn!(error = %e, "学习失败"),
+        }
+    }
+
+    fn learn_paused(&self) -> bool {
+        self.learn_paused_until.lock().expect("learn_paused_until 锁中毒").is_some_and(|t| Instant::now() < t)
+    }
+
+    /// 学习或整理的模型请求遇到额度用尽时，暂停后台学习（手动 `/learn now` 不受影响）。
+    fn pause_learning_on_quota(&self, e: &anyhow::Error) {
+        if quota_exhausted(e) {
+            *self.learn_paused_until.lock().expect("learn_paused_until 锁中毒") = Some(Instant::now() + QUOTA_PAUSE);
+        }
     }
 
     /// 执行一次学习与整理。`force` 时忽略开关、阈值与空闲要求（/learn now）。未执行返回 `None`。
@@ -181,13 +203,19 @@ impl Runtime {
         if count > 0 && (force || count >= i64::from(lc.batch_messages) || idle_ok) {
             match self.learn_batch(session, ckpt, &lc).await {
                 Ok(m) => done.push(m),
-                Err(e) => errors.push(format!("学习失败：{e:#}")),
+                Err(e) => {
+                    self.pause_learning_on_quota(&e);
+                    errors.push(format!("学习失败：{e:#}"));
+                }
             }
         }
         match self.consolidate_memory(force, &lc).await {
             Ok(Some(m)) => done.push(m),
             Ok(None) => {}
-            Err(e) => errors.push(format!("记忆整理失败：{e:#}")),
+            Err(e) => {
+                self.pause_learning_on_quota(&e);
+                errors.push(format!("记忆整理失败：{e:#}"));
+            }
         }
         if done.is_empty() && !errors.is_empty() {
             anyhow::bail!(errors.join("；"));
@@ -465,7 +493,8 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{KV_REV_APPLIED, consolidate, needs_repair_check, tally};
+    use super::{CONSOLIDATE_AT, KV_REV_APPLIED, consolidate, needs_repair_check, tally};
+    use std::time::Instant;
     use crate::runtime::test_support::{FakeLlm, test_runtime};
     use lyrabot_command::LearnCmd;
 
@@ -583,6 +612,32 @@ mod tests {
         assert!(ckpt().await.is_some(), "成功后推进进度");
         let today = rt.kit().persona.date_label(jiff::Timestamp::now().as_millisecond());
         assert!(llm.bodies.lock().unwrap().last().unwrap().contains(&today), "对话按日期分段交给学习器");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 额度用尽后后台学习暂停：暂停期间不再请求模型，手动 /learn now 照常；暂停到期后恢复。
+    #[tokio::test]
+    async fn background_learning_pauses_after_quota_exhausted() {
+        let llm = FakeLlm::start(429);
+        let (rt, dir) = test_runtime(&llm.base, "learnquota").await;
+        let requests = || llm.bodies.lock().unwrap().len();
+        let cands = (0..CONSOLIDATE_AT).map(|i| ("memory".to_owned(), format!("候选{i}"), "stated".to_owned())).collect();
+        rt.store().add_memory_candidates(cands).await.unwrap();
+
+        rt.learner_tick().await;
+        assert_eq!(requests(), 1, "候选已够数，后台整理请求一次模型");
+        for _ in 0..3 {
+            rt.learner_tick().await;
+        }
+        assert_eq!(requests(), 1, "额度用尽后暂停期间不再请求模型");
+
+        assert!(rt.learn_once(true).await.is_err());
+        assert_eq!(requests(), 2, "手动 /learn now 不受暂停影响");
+
+        *rt.learn_paused_until.lock().unwrap() = Some(Instant::now());
+        rt.learner_tick().await;
+        assert_eq!(requests(), 3, "暂停到期后恢复");
+        assert_eq!(rt.store().memory_candidates().await.unwrap().len(), CONSOLIDATE_AT, "失败不丢候选");
         std::fs::remove_dir_all(&dir).ok();
     }
 

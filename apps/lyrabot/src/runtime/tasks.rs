@@ -238,7 +238,7 @@ impl Runtime {
                 // 7d/30d 窗口更是几小时内恢复不了，因此直接结束本轮；用户再说话时计数清零重新开始
                 st.last_llm_at = Some(Instant::now());
                 st.keepalive_count = ka.max_count;
-                tracing::warn!(session, count, error = %e, "缓存保活遇到额度用尽，停止本轮保活");
+                tracing::info!(session, count, error = %e, "缓存保活遇到额度用尽，停止本轮保活");
             }
             Err(e) => {
                 // 失败也推进计时与计数，避免每 30 秒反复重试消耗额度
@@ -271,11 +271,6 @@ impl Runtime {
         self.kernel.touch_session(s.id);
         Ok(comp.usage)
     }
-}
-
-/// 错误是否为套餐额度用尽（普通限流、网络与 5xx 等不算）。
-fn quota_exhausted(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<lyrabot_llm::LlmError>().is_some_and(|e| e.kind == lyrabot_llm::ErrorKind::QuotaExhausted)
 }
 
 /// 后台结果交给主对话时的消息文本（以〔〕标明是系统信息，见 assets/persona/runtime/agency.md）。

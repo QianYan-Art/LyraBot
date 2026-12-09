@@ -91,6 +91,8 @@ pub struct Runtime {
     /// 表达/黑话检索索引；学习或删除后整体替换
     index: Mutex<Arc<Index>>,
     learning: AtomicBool,
+    /// 后台学习因额度用尽暂停到此刻（只在内存中，重启即恢复）；`/learn now` 不受影响
+    learn_paused_until: Mutex<Option<Instant>>,
     /// 主对话角色记忆文件（user.md / memory.md）的写锁：memory 工具、后台整理、/learn forget 与 undo 共用
     memory_lock: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<State>,
@@ -222,6 +224,7 @@ impl Runtime {
             kit: Mutex::new(kit),
             index: Mutex::new(index),
             learning: AtomicBool::new(false),
+            learn_paused_until: Mutex::new(None),
             memory_lock,
             state: Mutex::new(State::default()),
             queues: Arc::new(Queues::default()),
@@ -574,7 +577,12 @@ impl Runtime {
                 let _ = platform.send(Outbound::text("（工具调用陷入重复，已停下）")).await;
             }
             StopReason::Error => {
-                tracing::error!(error = ?o.error, "主对话本轮模型请求失败");
+                // 额度用尽是套餐档位下的预期情况，只作记录，不算告警（周报单独统计，见 docs/08 第 5 节）
+                if o.error.as_ref().is_some_and(|e| e.kind == lyrabot_llm::ErrorKind::QuotaExhausted) {
+                    tracing::info!(error = ?o.error, "主对话遇到额度用尽，本轮未回复");
+                } else {
+                    tracing::error!(error = ?o.error, "主对话本轮模型请求失败");
+                }
                 let _ = platform.send(Outbound::text(friendly(o.error.as_ref().map(|e| e.kind)))).await;
                 return;
             }
@@ -784,10 +792,20 @@ fn specialist_memory(c: &Config, kind: &WorkerKind) -> Vec<Arc<dyn Tool>> {
 
 /// 给用户看的错误说明：只说原因类别，原始响应只写日志。
 fn friendly_error(e: &anyhow::Error) -> String {
-    friendly(e.chain().find_map(|c| match c.downcast_ref::<lyrabot_agent::AgentError>() {
+    friendly(llm_kind(e))
+}
+
+/// 错误链里的模型错误类别（直接的 `LlmError` 或包在 `AgentError` 里的）。
+fn llm_kind(e: &anyhow::Error) -> Option<lyrabot_llm::ErrorKind> {
+    e.chain().find_map(|c| match c.downcast_ref::<lyrabot_agent::AgentError>() {
         Some(lyrabot_agent::AgentError::Llm(l)) => Some(l.kind),
         _ => c.downcast_ref::<lyrabot_llm::LlmError>().map(|l| l.kind),
-    }))
+    })
+}
+
+/// 错误是否为套餐额度用尽（普通限流、网络与 5xx 等不算）。保活、学习与主对话据此改为记录而非告警。
+fn quota_exhausted(e: &anyhow::Error) -> bool {
+    llm_kind(e) == Some(lyrabot_llm::ErrorKind::QuotaExhausted)
 }
 
 fn friendly(kind: Option<lyrabot_llm::ErrorKind>) -> String {

@@ -293,7 +293,10 @@ impl Kernel {
                         self.compact_backoff.lock().expect("compact_backoff 锁中毒").insert(session, est);
                         tracing::warn!(session, ?outcome, est, "自动压缩没压成，上下文再增长约 10% 之前不再重试");
                     }
-                    // 压缩本身失败不终止本轮，按原上下文继续（超长时由模型请求报错并保存输入）
+                    // 压缩本身失败不终止本轮，按原上下文继续（超长时由模型请求报错并保存输入）；额度用尽只作记录
+                    Err(AgentError::Llm(l)) if l.kind == ErrorKind::QuotaExhausted => {
+                        tracing::info!(session, error = %l, "会话压缩遇到额度用尽，本轮跳过压缩");
+                    }
                     Err(e) => tracing::warn!(session, error = %e, "会话压缩失败，本轮跳过压缩"),
                 }
             }

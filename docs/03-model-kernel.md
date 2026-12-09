@@ -24,7 +24,7 @@
 
 - 重试：仅对连接错误、429、5xx 做指数退避（尊重 `Retry-After`，单次等待不超过 30 s）；流已开始输出后不重试，交给上层决定。
 - 超时：连接超时可配；错误正文读取有期限并响应取消；SSE 未换行残余上限 8 MB，工具调用索引上限 128。
-- 错误分类：`RateLimited / QuotaExhausted / Auth / BadRequest / ContextOverflow / Transient / Cancelled / Unknown`（流式响应中途的 `error` 事件按正文识别额度用尽，其余记为 `Unknown`），上层据此决定压缩或报告。额度用尽时主对话角色如实说明，缓存保活结束本轮。
+- 错误分类：`RateLimited / QuotaExhausted / Auth / BadRequest / ContextOverflow / Transient / Cancelled / Unknown`（流式响应中途的 `error` 事件按正文识别额度用尽，其余记为 `Unknown`），上层据此决定压缩或报告。额度用尽时主对话角色如实说明，缓存保活结束本轮，后台学习暂停 30 分钟。当前订阅为最低档，额度用尽属预期情况：主对话、保活、学习与会话压缩遇到时一律记 INFO 日志（消息含“额度用尽”），不算告警，周报单独统计（`08-storage-operations.md` 第 5 节）。
 
 ## 2. 内核（lyrabot-agent，pi 式）
 
