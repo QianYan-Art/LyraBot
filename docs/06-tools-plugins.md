@@ -13,7 +13,7 @@
 | `todo` | 会话内整表覆盖的步骤清单 |
 | `cron` | 定时提醒与定时后台任务，北京时间，支持一次性 |
 | `mail` | 邮件服务器操作（沿用已验证的 Python 脚本） |
-| `komari_report` | Komari 公开 API 流量日报 |
+| `komari_report` | Komari 公开 API 流量日报（与本程序的运行周报无关，见 `08-storage-operations.md` 第 5.3 节） |
 | `blog_sync` | 执行服务器博客同步脚本 |
 | `skill_view` | 按需读取 SKILL.md |
 | `recall` | 检索主对话角色与用户的过往对话 |

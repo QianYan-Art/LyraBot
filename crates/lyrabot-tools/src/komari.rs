@@ -23,7 +23,8 @@ impl KomariReport {
             name: "komari_report".into(),
             description: "生成流量日报：只读查询 Komari 探针里全部公开可见节点（各台服务器）近 24 小时（UTC）的上下行流量。\
                           收到“流量日报”“流量报告”“服务器流量”“探针流量”指令时调用，把返回的 report 原样交回；缺数据的节点不记为零。\
-                          网站访问量、访客统计是另一回事，只有明确说网站或博客时才去看 nginx 日志。".into(),
+                          网站访问量、访客统计是另一回事，只有明确说网站或博客时才去看 nginx 日志；\
+                          “周报”“运行情况”“额度”“告警”问的是本程序自身的运行周报（lyrabot-report 技能），不调用本工具。".into(),
             parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         };
         Self { spec, config }

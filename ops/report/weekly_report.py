@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LyraBot 周报：只读汇总近 N 天的运行、模型与额度、告警、工具调用、消息任务与记忆变化。
+"""LyraBot 运行周报：只读汇总近 N 天的运行、模型与额度、告警、工具调用、消息任务与记忆变化。
 
 不调用模型、不写数据库与记忆；只写报告目录（周报、状态文件与记忆快照）。
 管理方案（生成、存放、保留、查看、停用）见 docs/08-storage-operations.md 第 5 节。
@@ -224,7 +224,7 @@ def read_db(db: Path, since_ms: int, rev_since_ms: int, now: dt.datetime) -> dic
 
 
 def render(r: dict) -> str:
-    out = [f"# LyraBot 周报（{r['since']:%Y-%m-%d} 至 {r['until']:%Y-%m-%d}）", "", f"生成于 {r['until']:%Y-%m-%d %H:%M}，部署版本 `{r['version']}`。数字由脚本统计，不经模型。", ""]
+    out = [f"# LyraBot 运行周报（{r['since']:%Y-%m-%d} 至 {r['until']:%Y-%m-%d}）", "", f"生成于 {r['until']:%Y-%m-%d %H:%M}，部署版本 `{r['version']}`。数字由脚本统计，不经模型。", ""]
 
     out += ["## 需要留意", ""]
     out += [f"- {h}" for h in r["hints"]] or ["- 无"]
