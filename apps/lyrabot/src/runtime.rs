@@ -879,6 +879,7 @@ fn friendly(kind: Option<lyrabot_llm::ErrorKind>) -> String {
     use lyrabot_llm::ErrorKind as K;
     match kind {
         Some(K::QuotaExhausted) => "（我这边的模型额度用完了，要等额度重置后才能好好回你。）".into(),
+        Some(K::PlanDenied) => "（现在的套餐用不了这个模型，发 /model 换回能用的模型，或者升级套餐后再找我。）".into(),
         Some(K::RateLimited) => "（模型那边有点忙，过一会儿再找我好吗。）".into(),
         Some(K::Auth) => "（模型认证失败了，需要检查一下 key。）".into(),
         Some(K::Transient) => "（暂时连不上模型，等会儿再试试。）".into(),
@@ -892,6 +893,16 @@ mod tests {
     use super::{Notify, Relay, State, requeue, settle};
     use crate::runtime::test_support::{FakeLlm, test_runtime};
     use lyrabot_core::Message;
+
+    /// 套餐无权使用模型时如实说明，不说成 key 认证失败（2026-12-09 k3.1-pro 的真实响应）。
+    #[test]
+    fn plan_denied_is_not_reported_as_auth_failure() {
+        let body = r#"{"error":{"message":"Your current subscription does not have access to k3.1-pro. Upgrade to higher-tier Kimi Code plans.","type":"permission_denied_error"}}"#;
+        let msg = super::friendly_error(&anyhow::Error::from(lyrabot_llm::LlmError::from_status(403, body, None)));
+        assert!(msg.contains("套餐用不了这个模型") && !msg.contains("认证"), "{msg}");
+        let auth = super::friendly_error(&anyhow::Error::from(lyrabot_llm::LlmError::from_status(401, "invalid key", None)));
+        assert!(auth.contains("认证失败"), "{auth}");
+    }
 
     /// --check 实际请求一次用到的模型：被拒（如套餐无权使用）时自检失败；额度用尽只提示，不算失败。
     #[tokio::test]

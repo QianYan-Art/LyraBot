@@ -20,6 +20,7 @@ high = "high"
 xhigh = "max"
 max = "max"
 
+# 模型目录：当前套餐只能用 kimi-for-coding；k3.1-pro、kimi-for-coding-highspeed 需更高档套餐（请求返回 403，主对话提示“套餐用不了这个模型”）
 [llm.providers.kimi-code.models."k3.1-pro"]
 context_length = 1048576
 vision = true
@@ -36,10 +37,10 @@ vision = true
 video = true
 
 [persona]
-model = "k3.1-pro"             # 主对话默认模型（k3、k3-256k 于 2026-12-18 下架；会话记着已删除的模型时自动改用这里的默认值）。
-                               # 2026-12-09 当前最低档套餐请求 k3.1-pro 被拒，服务器暂用 kimi-for-coding，12-18 后复核；lyrabot --check 会实际请求一次以确认有权使用
-effort = "low"
-context_window = 262144        # 主对话上下文窗口上限（256K；实际取模型窗口与此值的较小者，压缩按它触发）。k3.1-pro 本身是 1M
+model = "kimi-for-coding"      # 主对话模型。当前（最低档）Kimi Code 套餐只有 kimi-for-coding 可用（2026-12-09 实测），升级套餐后再改；
+                               # 改模型后先跑 lyrabot --check，它会实际请求一次，套餐无权使用时失败
+effort = "high"
+context_window = 262144        # 主对话上下文窗口上限（256K；实际取模型窗口与此值的较小者，压缩按它触发）。kimi-for-coding 本身是 1M
 assets_dir = "/opt/lyrabot/persona"
 # memory_dir = "data/memory"   # 默认 <data_dir>/memory
 
@@ -50,7 +51,7 @@ max_count = 9                  # 用户说话后最多连续保活次数（约 3
 # 多代理编排（docs/05-orchestra.md）
 [orchestra]
 default_model = "kimi-for-coding"
-default_effort = "high"
+default_effort = "low"        # 后台执行者与 ops、creator 专员的思考等级（专员未单独指定时）
 max_concurrent = 3
 context_window = 131072        # 后台执行者（worker 与专员）上下文窗口上限（128K；实际取模型窗口与此值的较小者）
 # compaction_ratio = 0.9        # 后台执行者的压缩触发比例与保留尾部；不写时沿用 [agent]

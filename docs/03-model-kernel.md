@@ -13,7 +13,7 @@
 
 - 端点：`https://api.kimi.com/coding/v1`，Chat Completions 传输；不带特殊 User-Agent 也返回 200，UA 仍可在配置中覆盖。
 - 当前 key 可用模型（`/models`，2026-12-09 复核）：`kimi-for-coding`（显示名 K2.8 Preview，1M）、`kimi-for-coding-highspeed`（256K）、`k3.1-pro`（1M）、`k3.1-pro-highspeed`（1M，2 倍用量），另有 `k3`（1M）与 `k3-256k`（256K）标注 2026-12-18 下架。全部 `supports_thinking_type=only`（思考恒开），`reasoning_effort` 均为 low/high/max。
-- 主对话模型（2026-12-09）：配置默认 `k3.1-pro`（后台与专员默认 `kimi-for-coding`），取代 `k3-256k`。当天实测最低档套餐请求 k3.1-pro 与 k3.1-pro-highspeed、kimi-for-coding-highspeed 均返回 403“当前订阅无权使用”，只有 `kimi-for-coding` 可用，因此服务器 `/etc/lyrabot/lyrabot.toml` 暂把 `persona.model` 设为 `kimi-for-coding`，预计下架后 k3.1-pro 会对该档开放，12-18 后复核再改回。`k3` 与 `k3-256k` 已从配置的模型目录删除，`/model` 不能再选。会话记着已删除的模型时（如下架前开的旧会话），续用、切换会话与每轮请求都会自动改用 `persona.model` 并写回会话（`Runtime::session_model`），不会报“模型不在目录中”。k3.1-pro 本身是 1M 窗口，主对话由 `persona.context_window`（默认 262144，即 256K）限住，见第 2.3 节。
+- 模型选择与套餐（2026-12-09）：当前最低档 Kimi Code 套餐实测只有 `kimi-for-coding` 可用，`k3.1-pro`、`k3.1-pro-highspeed`、`kimi-for-coding-highspeed` 都返回 403“当前订阅无权使用”。因此在升级套餐之前，主对话为 `kimi-for-coding`、思考 high，后台执行者与专员为 `kimi-for-coding`、思考 low，学习为 `kimi-for-coding`、思考 low。k3、k3-256k 于 2026-12-18 下架，已从配置的模型目录删除；目录中仍保留 `k3.1-pro` 与 `kimi-for-coding-highspeed`，以便升级后只改 `persona.model` 一行。会话记着已删除的模型时，续用、切换会话与每轮请求都会自动改用 `persona.model` 并写回会话（`Runtime::session_model`）。所有模型都是 1M 或 256K 窗口，主对话由 `persona.context_window`（默认 262144，即 256K）限住，见第 2.3 节。
 - 思考等级：参数名 `reasoning_effort`，只接受 `low/high/max`。配置 `effort_map`：low→low、medium→high、high→high、xhigh→max、max→max。不存在"关闭思考"。
 - 思考回放：带工具调用的 assistant 消息回放时携带模型返回的真实 `reasoning_content`；缺失时补单个空格，不伪造内容。
 - 缓存与连接复用：命中数在 `usage.prompt_tokens_details.cached_tokens`。`lyrabot_llm::build` 按 `ProviderConfig` 缓存复用 `Provider` 实例及其底层 HTTP/TLS 连接池（`/reload` 配置变更后自动重建）；内核按会话携带稳定的 `prompt_cache_key`（`lyrabot-s-<session>`），每次模型请求完成时记录 `prompt_tokens`、`cached_tokens`、命中率与距该会话上次请求的间隔 `idle_s`。不把五小时额度窗口当缓存时间。
@@ -25,7 +25,7 @@
 
 - 重试：仅对连接错误、429、5xx 做指数退避（尊重 `Retry-After`，单次等待不超过 30 s）；流已开始输出后不重试，交给上层决定。
 - 超时：连接超时可配；错误正文读取有期限并响应取消；SSE 未换行残余上限 8 MB，工具调用索引上限 128。
-- 错误分类：`RateLimited / QuotaExhausted / Auth / BadRequest / ContextOverflow / Transient / Cancelled / Unknown`（流式响应中途的 `error` 事件按正文识别额度用尽，其余记为 `Unknown`），上层据此决定压缩或报告。额度用尽时主对话角色如实说明，缓存保活结束本轮，后台学习暂停 30 分钟。当前订阅为最低档，额度用尽属预期情况：主对话、保活、学习与会话压缩遇到时一律记 INFO 日志（消息含“额度用尽”），不算告警，周报单独统计（`08-storage-operations.md` 第 5 节）。
+- 错误分类：`RateLimited / QuotaExhausted / PlanDenied / Auth / BadRequest / ContextOverflow / Transient / Cancelled / Unknown`（流式响应中途的 `error` 事件按正文识别额度用尽，其余记为 `Unknown`），上层据此决定压缩或报告。`PlanDenied`（2026-12-09）：403 且正文说明订阅不含该模型（kimi 返回 `permission_denied_error`，“Your current subscription does not have access to …”）时归为套餐无权使用，主对话提示“现在的套餐用不了这个模型，发 /model 换回能用的模型，或者升级套餐后再找我”，不再说成 key 认证失败；其余 401/403 仍为 `Auth`。额度用尽时主对话角色如实说明，缓存保活结束本轮，后台学习暂停 30 分钟。当前订阅为最低档，额度用尽属预期情况：主对话、保活、学习与会话压缩遇到时一律记 INFO 日志（消息含“额度用尽”），不算告警，周报单独统计（`08-storage-operations.md` 第 5 节）。
 
 ## 2. 内核（lyrabot-agent，pi 式）
 
@@ -65,7 +65,7 @@ pub trait Tool: Send + Sync {
 ### 2.3 会话树与压缩
 
 - 会话以条目树存储（SQLite `entries`：`id, session_id, parent_id, kind, payload, tokens, created_at`），会话记录当前叶子 `leaf_id`。分叉 = 新会话指向父会话某条目，零拷贝。
-- 压缩策略按会话给出（`TurnSpec.compaction`，2026-11-13）：触发比例、保留尾部、压缩风格与时间标注。主对话角色用 `[agent] compaction_ratio / compaction_keep_tokens`（默认 90%、20k）与聊天风格，窗口取模型窗口与 `persona.context_window`（默认 256K）的较小者，因此用 1M 的 k3.1-pro 时仍在约 236K 处压缩，`/status` 显示的分母也是这个生效窗口；后台执行者与专员用 `[orchestra]` 同名项（未配置时沿用 `[agent]`）与任务风格，窗口上限为 `orchestra.context_window`（默认 128K）。`/compact` 立即执行。token 本地按字符近似估算，口径为历史消息加固定前缀（系统段与工具定义），`/status` 与 `/compact` 共用；同一轮内的后续请求再用上一次服务端 usage 校准。
+- 压缩策略按会话给出（`TurnSpec.compaction`，2026-11-13）：触发比例、保留尾部、压缩风格与时间标注。主对话角色用 `[agent] compaction_ratio / compaction_keep_tokens`（默认 90%、20k）与聊天风格，窗口取模型窗口与 `persona.context_window`（默认 256K）的较小者，因此用 1M 的模型（如 kimi-for-coding）时仍在约 236K 处压缩，`/status` 显示的分母也是这个生效窗口；后台执行者与专员用 `[orchestra]` 同名项（未配置时沿用 `[agent]`）与任务风格，窗口上限为 `orchestra.context_window`（默认 128K）。`/compact` 立即执行。token 本地按字符近似估算，口径为历史消息加固定前缀（系统段与工具定义），`/status` 与 `/compact` 共用；同一轮内的后续请求再用上一次服务端 usage 校准。
 - 先折叠（2026-11-08，借鉴 Sodium 记忆系统）：切分点之前的工具结果在上下文中替换为一行占位（追加一条 `fold` 条目，原文不动）；折叠后低于窗口 60% 就到此为止，不调用模型。
 - 再摘要：仍不够时做“枚举式”摘要，输出 `{summary, capsule}`。聊天风格先清点对方说过的事实与近况、约定与提醒、称呼与偏好、纠正过的地方与未转述的后台结果，保留具体日期，胶囊只在有进行中的事时写；任务风格清点精确路径、命令、报错原文、编号、要求与决定，并在胶囊中列出已执行的外部操作（`side_effects`，续接时避免重复）。记录稿中图片、视频写成 `[图片]`、`[视频：路径]` 占位；聊天风格给用户消息标注落库时间（按人设时区），工具结果截得更短。胶囊含目标、要求与约束、已确认决定、已执行的外部操作、验证状态、下一步，由 `render_compaction` 按固定标签确定性渲染（每项 ≤8 条、每条 ≤150 字、胶囊 ≤1200 字），写入 `compaction` 条目；构建上下文时通过 `Store::context_branch` 从叶子回溯到最近的 compaction 条目的 `first_kept` 锚点即停，避免长寿命会话每次都读取并反序列化早已被压缩覆盖的远古条目。不是 JSON 时当作纯文本摘要；JSON 残缺时只取出其中能解析的 `summary` 字段，取不到才按无摘要处理，不把残骸写进摘要。
 - 结果分四种（`CompactOutcome`）：已摘要、仅折叠、无可压缩内容（切分点前只剩上次的摘要，或全部内容都在保留尾部内）、摘要为空；`/compact` 分别给出说明。自动压缩只有生成了摘要才刷新主对话角色的记忆快照（`Compacted { summarized: true }`）；手动 `/compact` 不论结果都刷新当前会话的记忆快照（记忆工具与 `/learn forget` 提示的“新会话或 /compact 后生效”依赖这一点）。

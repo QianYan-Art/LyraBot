@@ -110,7 +110,7 @@ fn d_worker_model() -> String {
     "kimi-for-coding".into()
 }
 fn d_worker_effort() -> Effort {
-    Effort::High
+    Effort::Low
 }
 fn d_concurrent() -> usize {
     3

@@ -7,6 +7,8 @@ pub enum ErrorKind {
     RateLimited,
     /// 套餐额度用尽（如 kimi 5 小时窗口），重试无意义
     QuotaExhausted,
+    /// 当前套餐无权使用该模型（403，正文说明订阅不含此模型）：key 本身有效，换模型或升级套餐前重试无意义
+    PlanDenied,
     ContextOverflow,
     BadRequest,
     /// 网络、超时、5xx 等可重试错误
@@ -31,6 +33,7 @@ impl LlmError {
     pub fn from_status(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
         let lower = body.to_ascii_lowercase();
         let kind = match status {
+            403 if plan_denied_text(&lower) => ErrorKind::PlanDenied,
             401 | 403 => ErrorKind::Auth,
             429 if quota_text(&lower) => ErrorKind::QuotaExhausted,
             429 => ErrorKind::RateLimited,
@@ -58,6 +61,12 @@ impl LlmError {
     pub fn retryable(&self) -> bool {
         matches!(self.kind, ErrorKind::Transient | ErrorKind::RateLimited)
     }
+}
+
+/// 套餐不含该模型的正文特征（参数为已转小写的正文）。
+/// kimi 2026-12-09 实测：`{"error":{"message":"Your current subscription does not have access to k3.1-pro. Upgrade ...","type":"permission_denied_error"}}`
+fn plan_denied_text(lower: &str) -> bool {
+    lower.contains("subscription") || lower.contains("does not have access")
 }
 
 /// 套餐额度用尽的正文特征（参数为已转小写的正文）。
@@ -89,6 +98,10 @@ mod tests {
     #[test]
     fn classify() {
         assert_eq!(LlmError::from_status(401, "", None).kind, ErrorKind::Auth);
+        assert_eq!(LlmError::from_status(403, r#"{"error":{"message":"invalid key"}}"#, None).kind, ErrorKind::Auth);
+        let plan = r#"{"error":{"message":"Your current subscription does not have access to k3.1-pro. Upgrade to higher-tier Kimi Code plans.","type":"permission_denied_error"}}"#;
+        assert_eq!(LlmError::from_status(403, plan, None).kind, ErrorKind::PlanDenied, "套餐无权使用不是认证失败");
+        assert!(!LlmError::from_status(403, plan, None).retryable());
         assert_eq!(LlmError::from_status(429, "", None).kind, ErrorKind::RateLimited);
         let quota = LlmError::from_status(429, r#"{"error":{"type":"exceeded_current_quota_error","message":"You've reached your 5-hour usage limit."}}"#, None);
         assert_eq!(quota.kind, ErrorKind::QuotaExhausted);

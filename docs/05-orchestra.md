@@ -41,7 +41,7 @@
 
 ## 5. 配置与命令
 
-- 配置 `[orchestra]`：`default_model`（kimi-for-coding）、`default_effort`（high）、`max_concurrent`、`context_window`（默认 `131072` 即 128K；后台实际窗口取所用模型窗口与该值的较小者，主会话不受此限，用于限制后台 worker 与专员单次任务的上下文窗口上限，与 `[agent] compaction_keep_tokens = 20000` 配合；子代理不设缓存保活）、`worker_prompt`、`worker_tools`、`[orchestra.specialists.<名>]`（description、model、effort、tools、memory）。专员不写 model/effort 时跟随默认值；现网主对话角色为 `k3-256k`/low，执行者与 ops、creator 专员均为 `kimi-for-coding`/high（2026-11-08 起）。
+- 配置 `[orchestra]`：`default_model`（kimi-for-coding）、`default_effort`（low，2026-12-09 起；此前为 high）、`max_concurrent`、`context_window`（默认 `131072` 即 128K；后台实际窗口取所用模型窗口与该值的较小者，主会话不受此限，用于限制后台 worker 与专员单次任务的上下文窗口上限，与 `[agent] compaction_keep_tokens = 20000` 配合；子代理不设缓存保活）、`worker_prompt`、`worker_tools`、`[orchestra.specialists.<名>]`（description、model、effort、tools、memory）。专员不写 model/effort 时跟随默认值；现网（2026-12-09 起，当前套餐只有 kimi-for-coding 可用）主对话角色为 `kimi-for-coding`/high，执行者与 ops、creator 专员为 `kimi-for-coding`/low。
 - 命令：`/agent` 或 `/agent list`（列表）、`/agent <id>`（详情 + 最近回复）、`/agent <id> stop`、`/agent <id> <话>`（运行中插话，已结束续接）。
 - 定时任务的 `task` 动作也经 delegate 派出（brief，并注明用户此刻不一定在线）。
 
