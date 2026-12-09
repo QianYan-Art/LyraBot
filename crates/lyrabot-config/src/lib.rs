@@ -96,6 +96,9 @@ impl Config {
         if o.context_window == 0 {
             return Err(ConfigError::Invalid("orchestra.context_window 必须大于 0".into()));
         }
+        if self.agent.compaction_keep_tokens >= self.persona.context_window {
+            return Err(ConfigError::Invalid("agent.compaction_keep_tokens 必须小于 persona.context_window".into()));
+        }
         let pc = &self.persona.pacer;
         if pc.max_segments == 0 || pc.debounce_ms > pc.max_wait_ms {
             return Err(ConfigError::Invalid("persona.pacer：max_segments 至少为 1，且 debounce_ms 不大于 max_wait_ms".into()));
@@ -182,20 +185,21 @@ key_file = "k.txt"
 transport = "chat_completions"
 [llm.providers.kimi-code.effort_map]
 medium = "high"
-[llm.providers.kimi-code.models.k3-256k]
-context_length = 262144
+[llm.providers.kimi-code.models."k3.1-pro"]
+context_length = 1048576
 vision = true
+video = true
 [llm.providers.kimi-code.models.kimi-for-coding]
 context_length = 1048576
 [persona]
-model = "k3-256k"
+model = "k3.1-pro"
 effort = "low"
 assets_dir = "persona"
 [orchestra]
 worker_prompt = "agents/worker.md"
 [orchestra.specialists.ops]
 description = "运维"
-model = "k3-256k"
+model = "k3.1-pro"
 "#;
         let p = dir.join("lyrabot.toml");
         std::fs::write(&p, cfg).unwrap();
@@ -221,6 +225,7 @@ model = "k3-256k"
         assert_eq!(c.persona.assets_dir, d.join("persona"));
         assert_eq!(c.data_dir, d.join("data"));
         assert_eq!(c.persona.memory_dir, d.join("data").join("memory"));
+        assert_eq!(c.persona.context_window, 262_144, "主对话窗口默认 256K，不随 1M 模型放大");
         assert!(!format!("{c:?}").contains("sk-secret-value"));
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -242,7 +247,7 @@ model = "k3-256k"
     fn rejects_unknown_model() {
         let d = tmpdir("badmodel");
         let p = write_fixture(&d, "k");
-        let t = std::fs::read_to_string(&p).unwrap().replace("model = \"k3-256k\"", "model = \"nope\"");
+        let t = std::fs::read_to_string(&p).unwrap().replace("model = \"k3.1-pro\"", "model = \"nope\"");
         std::fs::write(&p, t).unwrap();
         assert!(matches!(Config::load(&p), Err(ConfigError::Invalid(_))));
         let _ = std::fs::remove_dir_all(&d);

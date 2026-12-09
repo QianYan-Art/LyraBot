@@ -89,6 +89,8 @@ pub struct PersonaConfig {
     pub memory_dir: PathBuf,
     /// 表情包目录；默认 `<data_dir>/stickers`
     pub stickers_dir: PathBuf,
+    /// 主对话上下文窗口上限（默认 262144，即 256K）；实际取模型窗口与此值的较小者，压缩按它触发
+    pub context_window: u64,
     pub pacer: PacerSettings,
     pub keepalive: KeepaliveSettings,
     pub learner: LearnerSettings,

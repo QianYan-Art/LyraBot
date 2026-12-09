@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(parse("/status"), Some(Ok(Command::Status)));
         assert_eq!(parse("/status extra"), Some(Err(ParseError::BadArgs("status".into()))));
         assert_eq!(parse("/new 5"), Some(Err(ParseError::BadArgs("new".into()))));
-        assert_eq!(parse(" /Model  k3-256k "), Some(Ok(Command::Model(Some("k3-256k".into())))));
+        assert_eq!(parse(" /Model  k3.1-pro "), Some(Ok(Command::Model(Some("k3.1-pro".into())))));
         assert_eq!(parse("／new"), Some(Ok(Command::New)));
         assert_eq!(parse("/effort"), Some(Ok(Command::Effort(None))));
         assert_eq!(parse("/effort HIGH"), Some(Ok(Command::Effort(Some(Effort::High)))));

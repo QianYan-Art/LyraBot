@@ -96,6 +96,8 @@ context_length = 8192
 video = true
 [llm.providers.p.models."kimi-for-coding"]
 context_length = 8192
+[llm.providers.p.models.big]
+context_length = 1048576
 [persona]
 provider = "p"
 model = "m"

@@ -94,10 +94,7 @@ impl Runtime {
             Err(lyrabot_store::StoreError::Invalid(_)) => return Ok(card::warn(format!("#{target} 不是{pname}的会话，无法切换"))),
             Err(e) => return Err(e.into()),
         };
-        if model_info(&c, &row.model).is_err() {
-            row.model = c.persona.model.clone();
-            self.store.update_session(target, Some(row.model.clone()), None, None).await?;
-        }
+        row.model = self.session_model(&c, &row).await?;
         {
             let mut st = self.state();
             st.session = target;
@@ -248,12 +245,14 @@ impl Runtime {
 
     async fn status(&self) -> Result<String> {
         let c = self.cfg.get();
+        let spec = self.persona_spec(&c, &self.store.session(self.session()).await?, "").await?;
+        // persona_spec 可能把已下架的模型换成默认模型，重读会话以显示实际模型
         let s = self.store.session(self.session()).await?;
-        let info = model_info(&c, &s.model)?;
         let ctx = self.kernel.context(s.id).await?;
-        // 与自动压缩同一口径：历史消息 + 固定前缀（系统段与工具定义）。
+        // 与自动压缩同一口径：历史消息 + 固定前缀（系统段与工具定义），分母为实际生效的窗口（模型窗口与配置上限的较小者）。
         // 不用 last_usage 校准：它是整轮多次请求的累计值，且在 /new、/compact 后不清零，会让占用虚高
-        let est = lyrabot_agent::context::estimate_messages(&ctx) + self.persona_spec(&c, &s, "").await?.fixed_tokens();
+        let est = lyrabot_agent::context::estimate_messages(&ctx) + spec.fixed_tokens();
+        let window = spec.context_window;
         let workers = self.sup.running();
         let (phase, pending, last, total) = {
             let st = self.state();
@@ -275,8 +274,8 @@ impl Runtime {
             .item(format!("#{}｜{phase}", s.id))
             .item(format!("{}｜思考 {}", s.model, s.effort))
             .section("上下文")
-            .line(card::bar(est as f64 / info.context_length.max(1) as f64))
-            .line(format!("约 {} / {} token", tokens(est), tokens(info.context_length)))
+            .line(card::bar(est as f64 / window.max(1) as f64))
+            .line(format!("约 {} / {} token", tokens(est), tokens(window)))
             .section("用量")
             .item(format!("上一轮 输入 {}，输出 {}", tokens(last.prompt_tokens), tokens(last.completion_tokens)))
             .item(format!("缓存命中 {:.0}%（累计 {:.0}%）", hit(&last), hit(&total)))
@@ -355,6 +354,22 @@ mod tests {
     fn compact_numbers_for_chat() {
         assert_eq!((tokens(999), tokens(12_345), tokens(262_144), tokens(1_048_576)), ("999".into(), "12.3k".into(), "262.1k".into(), "1.0M".into()));
         assert_eq!((duration(42), duration(125), duration(3_725), duration(90_000)), ("42 秒".into(), "2 分".into(), "1 小时 2 分".into(), "1 天 1 小时".into()));
+    }
+
+    /// 主对话窗口：1M 模型也按 persona.context_window（默认 256K）计；会话记着的模型被移出目录（上游下架）时改用默认模型，不报错。
+    #[tokio::test]
+    async fn persona_window_is_capped_and_retired_model_falls_back() {
+        use lyrabot_command::Command;
+        let (rt, dir) = crate::runtime::test_support::test_runtime("http://127.0.0.1:9", "window").await;
+        rt.command(Command::Model(Some("big".into()))).await.unwrap();
+        let st = rt.command(Command::Status).await.unwrap();
+        assert!(st.contains("big｜思考") && st.contains("/ 262.1k token"), "{st}");
+
+        rt.store().update_session(rt.session(), Some("retired".into()), None, None).await.unwrap();
+        let st = rt.command(Command::Status).await.unwrap();
+        assert!(st.contains("m｜思考"), "{st}");
+        assert_eq!(rt.store().session(rt.session()).await.unwrap().model, "m", "改用的默认模型写回会话");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

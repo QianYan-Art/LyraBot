@@ -173,6 +173,8 @@ struct RawPersona {
     assets_dir: PathBuf,
     memory_dir: Option<PathBuf>,
     stickers_dir: Option<PathBuf>,
+    #[serde(default = "d_persona_window")]
+    context_window: u64,
     #[serde(default)]
     pacer: PacerSettings,
     #[serde(default)]
@@ -181,6 +183,10 @@ struct RawPersona {
     learner: LearnerSettings,
     #[serde(default = "d_persona_tools")]
     tools: Vec<String>,
+}
+
+fn d_persona_window() -> u64 {
+    262_144
 }
 
 fn d_persona_tools() -> Vec<String> {
@@ -234,6 +240,7 @@ pub(crate) fn load_config(path: &Path) -> Result<Config> {
         assets_dir: resolve(&raw.persona.assets_dir),
         memory_dir: raw.persona.memory_dir.as_deref().map(resolve).unwrap_or_else(|| data_dir.join("memory")),
         stickers_dir: raw.persona.stickers_dir.as_deref().map(resolve).unwrap_or_else(|| data_dir.join("stickers")),
+        context_window: raw.persona.context_window,
         pacer: raw.persona.pacer,
         keepalive: raw.persona.keepalive,
         learner: raw.persona.learner,

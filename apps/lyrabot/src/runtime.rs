@@ -236,6 +236,9 @@ impl Runtime {
             _ => rt.new_persona_session().await?,
         };
         rt.state().session = session;
+        // 续用的会话若记着已下架（已从配置删除）的模型，启动时就改回默认模型，不等第一条消息
+        let row = rt.store.session(session).await?;
+        rt.session_model(&rt.cfg.get(), &row).await?;
         // 在平台接入、定时任务启动之前：把上次被中断的任务转成汇报，并装载所有未确认的汇报
         let recovered = rt.sup.recover().await.map_err(anyhow::Error::msg).context("恢复被中断的后台任务")?;
         // 上次记忆整理若在写文件途中退出，补写完整（修订已记下）
@@ -636,7 +639,8 @@ impl Runtime {
     /// 主对话角色一轮请求的完整规格：S1+S2 系统段、轻工具、时间尾注入。
     async fn persona_spec(&self, c: &Config, s: &SessionRow, query: &str) -> Result<TurnSpec> {
         let pcfg = c.provider(&c.persona.provider).context("persona provider 未配置")?;
-        let info = model_info(c, &s.model)?;
+        let model = self.session_model(c, s).await?;
+        let info = model_info(c, &model)?;
         let kit = self.kit();
         let s2 = self.snapshot(s.id).await?;
         let mut wanted: Vec<&str> = c.persona.tools.iter().map(String::as_str).filter(|n| self.tools.get(n).is_some()).collect();
@@ -652,9 +656,10 @@ impl Runtime {
         }
         Ok(TurnSpec {
             provider: lyrabot_llm::build(pcfg)?,
-            model: s.model.clone(),
+            model,
             effort: s.effort.parse::<Effort>().ok(),
-            context_window: info.context_length,
+            // 主对话窗口取模型窗口与 persona.context_window（默认 256K）的较小者：换成 1M 模型也不会拖到近百万 token 才压缩
+            context_window: info.context_length.min(c.persona.context_window),
             max_output_tokens: info.max_output_tokens,
             system: kit.persona.system(&s2),
             tools,
@@ -769,6 +774,19 @@ impl Runtime {
     /// 而不是误报成“被要求停止”；其子进程随服务的 cgroup 一起结束。
     pub async fn shutdown(&self) {
         self.stop_current();
+    }
+}
+
+impl Runtime {
+    /// 主对话会话实际使用的模型：会话记录的模型已不在模型目录（如上游下架后从配置删除）时，
+    /// 改用 `persona.model` 并写回会话。启动续用、切换会话与每轮请求都经这里，不会因旧模型名报错。
+    async fn session_model(&self, c: &Config, s: &SessionRow) -> Result<String> {
+        if model_info(c, &s.model).is_ok() {
+            return Ok(s.model.clone());
+        }
+        tracing::info!(session = s.id, from = %s.model, to = %c.persona.model, "会话模型已不在模型目录，改用默认模型");
+        self.store.update_session(s.id, Some(c.persona.model.clone()), None, None).await?;
+        Ok(c.persona.model.clone())
     }
 }
 
