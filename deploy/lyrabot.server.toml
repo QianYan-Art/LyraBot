@@ -36,7 +36,8 @@ vision = true
 video = true
 
 [persona]
-model = "k3.1-pro"             # 主对话默认模型（k3、k3-256k 于 2026-12-18 下架；会话记着已删除的模型时自动改用这里的默认值）
+model = "k3.1-pro"             # 主对话默认模型（k3、k3-256k 于 2026-12-18 下架；会话记着已删除的模型时自动改用这里的默认值）。
+                               # 2026-12-09 当前最低档套餐请求 k3.1-pro 被拒，服务器暂用 kimi-for-coding，12-18 后复核；lyrabot --check 会实际请求一次以确认有权使用
 effort = "low"
 context_window = 262144        # 主对话上下文窗口上限（256K；实际取模型窗口与此值的较小者，压缩按它触发）。k3.1-pro 本身是 1M
 assets_dir = "/opt/lyrabot/persona"

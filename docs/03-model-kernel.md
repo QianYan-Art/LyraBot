@@ -13,11 +13,11 @@
 
 - 端点：`https://api.kimi.com/coding/v1`，Chat Completions 传输；不带特殊 User-Agent 也返回 200，UA 仍可在配置中覆盖。
 - 当前 key 可用模型（`/models`，2026-12-09 复核）：`kimi-for-coding`（显示名 K2.8 Preview，1M）、`kimi-for-coding-highspeed`（256K）、`k3.1-pro`（1M）、`k3.1-pro-highspeed`（1M，2 倍用量），另有 `k3`（1M）与 `k3-256k`（256K）标注 2026-12-18 下架。全部 `supports_thinking_type=only`（思考恒开），`reasoning_effort` 均为 low/high/max。
-- 主对话模型（2026-12-09）：默认 `k3.1-pro`，取代 `k3-256k`；`k3` 与 `k3-256k` 已从配置的模型目录删除，`/model` 不能再选。会话记着已删除的模型时（如下架前开的旧会话），续用、切换会话与每轮请求都会自动改用 `persona.model` 并写回会话（`Runtime::session_model`），不会报“模型不在目录中”。k3.1-pro 本身是 1M 窗口，主对话由 `persona.context_window`（默认 262144，即 256K）限住，见第 2.3 节。
+- 主对话模型（2026-12-09）：配置默认 `k3.1-pro`（后台与专员默认 `kimi-for-coding`），取代 `k3-256k`。当天实测最低档套餐请求 k3.1-pro 与 k3.1-pro-highspeed、kimi-for-coding-highspeed 均返回 403“当前订阅无权使用”，只有 `kimi-for-coding` 可用，因此服务器 `/etc/lyrabot/lyrabot.toml` 暂把 `persona.model` 设为 `kimi-for-coding`，预计下架后 k3.1-pro 会对该档开放，12-18 后复核再改回。`k3` 与 `k3-256k` 已从配置的模型目录删除，`/model` 不能再选。会话记着已删除的模型时（如下架前开的旧会话），续用、切换会话与每轮请求都会自动改用 `persona.model` 并写回会话（`Runtime::session_model`），不会报“模型不在目录中”。k3.1-pro 本身是 1M 窗口，主对话由 `persona.context_window`（默认 262144，即 256K）限住，见第 2.3 节。
 - 思考等级：参数名 `reasoning_effort`，只接受 `low/high/max`。配置 `effort_map`：low→low、medium→high、high→high、xhigh→max、max→max。不存在"关闭思考"。
 - 思考回放：带工具调用的 assistant 消息回放时携带模型返回的真实 `reasoning_content`；缺失时补单个空格，不伪造内容。
 - 缓存与连接复用：命中数在 `usage.prompt_tokens_details.cached_tokens`。`lyrabot_llm::build` 按 `ProviderConfig` 缓存复用 `Provider` 实例及其底层 HTTP/TLS 连接池（`/reload` 配置变更后自动重建）；内核按会话携带稳定的 `prompt_cache_key`（`lyrabot-s-<session>`），每次模型请求完成时记录 `prompt_tokens`、`cached_tokens`、命中率与距该会话上次请求的间隔 `idle_s`。不把五小时额度窗口当缓存时间。
-- 自检：`lyrabot --check` 只核对配置里的模型 ID 是否出现在 `/models` 列表中；`/models` 返回的 `context_length`、模态与 effort 可选值是人工核对后写进配置的，自检不逐项比对。
+- 自检：`lyrabot --check` 核对配置里的模型 ID 是否出现在 `/models` 列表中，并对实际要用的模型（主对话、学习、看视频、后台默认与专员指定的模型）各发一次 `max_tokens = 1` 的请求：被拒时自检失败并列出模型，额度用尽只提示无法验证（2026-12-09 起；列表里有不等于当前套餐有权使用）；`/models` 返回的 `context_length`、模态与 effort 可选值是人工核对后写进配置的，自检不逐项比对。
 - 模态：目录中现有模型（`kimi-for-coding`、`kimi-for-coding-highspeed`、`k3.1-pro` 系列）都支持文字、图片与视频输入；已下架的 `k3-256k` 曾只有文字与图片。视频以 `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,…"}}` 发送，服务器实测通过（2 秒测试视频 566 输入 token）。
 - 媒体编码按目标模型在模型目录中的 `vision` / `video` 能力处理：本地 `file://` 图片（≤10 MB）与视频（≤20 MB）在请求时才转为 data URI；模型不支持视频、视频超限、或请求设了 `strip_video` 时不发画面，改为一句提示“需要了解内容时用 watch_video 查看 <路径>”（见 `06-tools-plugins.md` 第 2 节；非本地来源如远程地址、data URI 代看工具读不了，只提示无法查看，不把原文写进提示）。流式响应中途的 `error` 事件同样按正文识别额度用尽（`QuotaExhausted`）。主对话角色在 watch_video 已注册且当前配置的 `video_model` 可用时固定 `strip_video = true`，主模型换成支持视频的模型也不会直接收视频；后台执行者按模型能力处理。
 

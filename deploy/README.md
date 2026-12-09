@@ -39,6 +39,8 @@ scp target/x86_64-unknown-linux-gnu/release/lyrabot root@<server>:/opt/lyrabot/b
 ssh root@<server> 'chmod 755 /opt/lyrabot/bin/lyrabot.new && cp -a /opt/lyrabot/bin/lyrabot /opt/lyrabot/bin/lyrabot.prev && mv -f /opt/lyrabot/bin/lyrabot.new /opt/lyrabot/bin/lyrabot && systemctl restart lyrabot'
 ```
 
+替换前先自检新程序：`/opt/lyrabot/bin/lyrabot.new --config /etc/lyrabot/lyrabot.toml --check`。它会对主对话、学习、看视频、后台与专员要用的模型各发一次 1 token 请求，有模型被拒（如当前套餐无权使用）时以非零退出并列出模型，此时不要替换；改了 `persona.model` 等模型配置后同样先跑一次。自检会打开现用数据库，可能把会话记着的已下架模型改为默认模型。
+
 回退到上一版程序：`mv /opt/lyrabot/bin/lyrabot.prev /opt/lyrabot/bin/lyrabot && systemctl restart lyrabot`。
 
 只改人格资产或已有技能的正文时重新上传对应目录，然后在 QQ 发 `/reload`（S2 记忆快照在新会话或压缩后生效）；新增技能或改技能描述需重启。

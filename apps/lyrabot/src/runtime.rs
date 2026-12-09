@@ -741,9 +741,58 @@ impl Runtime {
                 Err(e) => println!("提供方 {id}：连通失败 {e}"),
             }
         }
+        let failed = self.probe_models(&c).await?;
         let rss = memory_stats::memory_stats().map(|m| m.physical_mem / 1024 / 1024).unwrap_or(0);
         println!("内存 {rss} MB");
+        if !failed.is_empty() {
+            anyhow::bail!("以下模型当前不可用：{}", failed.join("、"));
+        }
         Ok(())
+    }
+
+    /// 自检时对实际要用的模型各发一次 1 token 请求。模型列表只说明模型存在，不说明当前套餐有权使用：
+    /// 2026-12-09 k3.1-pro 在列表里，请求却被拒（需更高档套餐），只核对列表时部署后主对话才出错。
+    /// 额度用尽只提示无法验证，不算失败。返回请求失败的模型。
+    async fn probe_models(&self, c: &Config) -> Result<Vec<String>> {
+        let mut used: std::collections::BTreeMap<(String, String), Vec<String>> = Default::default();
+        let mut add = |p: &str, m: &str, why: &str| used.entry((p.to_owned(), m.to_owned())).or_default().push(why.to_owned());
+        add(&c.persona.provider, &c.persona.model, "主对话");
+        if c.persona.learner.enabled {
+            add(&c.persona.provider, &c.persona.learner.model, "学习");
+        }
+        if lyrabot_plugins::video_model_ready(c) {
+            add(&c.persona.provider, &c.tools.video_model, "看视频");
+        }
+        add(&c.orchestra.provider, &c.orchestra.default_model, "后台");
+        for (name, s) in &c.orchestra.specialists {
+            if let Some(m) = &s.model {
+                add(&c.orchestra.provider, m, &format!("专员 {name}"));
+            }
+        }
+        let mut failed = Vec::new();
+        for ((pid, model), why) in used {
+            let Some(pc) = c.provider(&pid) else { continue };
+            let req = lyrabot_llm::ChatRequest {
+                model: model.clone(),
+                system: Vec::new(),
+                messages: vec![Message::user(".")],
+                tools: Vec::new(),
+                effort: Some(Effort::Low),
+                max_tokens: Some(1),
+                cache_key: None,
+                strip_video: false,
+            };
+            let why = why.join("、");
+            match lyrabot_llm::build(pc)?.complete(req, CancellationToken::new()).await {
+                Ok(_) => println!("模型 {model}（{why}）：请求成功"),
+                Err(e) if e.kind == lyrabot_llm::ErrorKind::QuotaExhausted => println!("模型 {model}（{why}）：额度用尽，暂时无法验证"),
+                Err(e) => {
+                    println!("  ✗ 模型 {model}（{why}）：请求失败 {e}");
+                    failed.push(model);
+                }
+            }
+        }
+        Ok(failed)
     }
 
     /// 平台不再有输入时（命令行 stdin 读到 EOF）把已缓冲的消息与本轮跑完再退出：
@@ -841,7 +890,22 @@ fn friendly(kind: Option<lyrabot_llm::ErrorKind>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Notify, Relay, State, requeue, settle};
+    use crate::runtime::test_support::{FakeLlm, test_runtime};
     use lyrabot_core::Message;
+
+    /// --check 实际请求一次用到的模型：被拒（如套餐无权使用）时自检失败；额度用尽只提示，不算失败。
+    #[tokio::test]
+    async fn check_fails_when_a_configured_model_is_rejected() {
+        let llm = FakeLlm::start(400);
+        let (rt, dir) = test_runtime(&llm.base, "check").await;
+        let err = rt.check().await.unwrap_err().to_string();
+        assert!(err.contains("不可用") && err.contains('m'), "{err}");
+        llm.status.store(429, std::sync::atomic::Ordering::SeqCst);
+        assert!(rt.check().await.is_ok(), "额度用尽不阻止部署");
+        llm.set_reply("ok");
+        assert!(rt.check().await.is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     fn relay(id: i64, notify: Notify) -> Relay {
         Relay { id, msg: Message::user(format!("〔后台结果 {id}〕")), notify }
