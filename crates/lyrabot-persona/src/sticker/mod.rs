@@ -1,5 +1,5 @@
 //! sticker：表情包库。文件名即索引，规则见 [`name`]：`情绪-内容-角色.gif`。
-//! 支持按情绪或名字发送、列出全部、把对方发来的图片收藏进库（统一转成 GIF，见 [`gif`]）、删除（移到回收目录，可找回）。
+//! 支持按情绪或名字发送、列出全部、把对方发来的图片收藏进库（统一转成 GIF，见 [`gif`]）、删除（移到回收目录）与找回。
 //! 每次调用重新扫描目录，收藏后立即可用；工具说明不含库存清单，保证字节稳定、不破坏提示词缓存。
 
 mod gif;
@@ -68,16 +68,17 @@ impl Sticker {
                 "action=save 把对方发来的一张图收藏成表情包：image 填消息里〔表情包 文件名〕或〔图片 文件名〕中的文件名；",
                 "emotion 选最贴近的情绪；content 用英文写图上的字或动作（如 why like this、hug），character 用英文写角色外观（如 white hair、pink cat）。",
                 "程序会统一转成 GIF（QQ 只把 GIF 显示成表情）并按规则命名。只在对方让你收藏、或明显是想让你学会用的表情包时收藏，照片和截图不要存。",
-                "action=remove 删掉一张（填 name）：只在对方明确要删时用，删除前先用 list 核对名字。"
+                "action=remove 删掉一张（填 name）：只在对方明确要删时用，删除前先用 list 核对名字；删掉的会移到回收目录，list 会一并列出。",
+                "action=restore 把回收目录里的一张找回库里（填 name）。"
             )
             .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["send", "list", "save", "remove"]},
+                    "action": {"type": "string", "enum": ["send", "list", "save", "remove", "restore"]},
                     "emotion": {"type": "string", "enum": EMOTIONS},
                     "hint": {"type": "string", "description": "send：英文画面关键词，在同一情绪里筛选"},
-                    "name": {"type": "string", "description": "send / remove：表情包名字（list 里列出的）"},
+                    "name": {"type": "string", "description": "send / remove / restore：表情包名字（list 里列出的）"},
                     "image": {"type": "string", "description": "save：〔图片 文件名〕里的文件名"},
                     "content": {"type": "string", "description": "save：图上的字或动作，英文"},
                     "character": {"type": "string", "description": "save：角色外观，英文"}
@@ -141,14 +142,36 @@ impl Sticker {
         if let Err(e) = std::fs::create_dir_all(&trash) {
             return ToolOutput::err(format!("创建回收目录失败：{e}"));
         }
+        // 回收目录里已有同名（之前删过同名的另一张）时直接覆盖会丢图：按“名字_序号”另存
         let mut dest = trash.join(format!("{want}.{}", name::EXT));
-        if dest.exists() {
-            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-            dest = trash.join(format!("{want}.{ts}.{}", name::EXT));
+        for i in 2u32.. {
+            if !dest.exists() {
+                break;
+            }
+            dest = trash.join(format!("{want}_{i}.{}", name::EXT));
         }
         match std::fs::rename(path, &dest) {
             Ok(()) => ToolOutput::ok(format!("已删除 {want}（移到了回收目录，需要时可以找回）")),
             Err(e) => ToolOutput::err(format!("删除失败：{e}")),
+        }
+    }
+
+    /// 找回：从回收目录移回库里；库里已有同名时不覆盖。
+    fn restore(&self, args: &Value) -> ToolOutput {
+        let Some(want) = str_arg(args, "name").map(str::to_ascii_lowercase) else { return ToolOutput::err("restore 需要 name") };
+        let src = self.dir.join(TRASH_DIR).join(format!("{want}.{}", name::EXT));
+        // 回收目录里的名字可能带 `_2` 等序号：找回时去掉序号，按原名放回
+        let original = want.rsplit_once('_').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or(want.as_str(), |(base, _)| base);
+        if !src.is_file() || StickerName::parse(original).is_none() {
+            return ToolOutput::err(format!("回收目录里没有 `{want}`，可先 list 查看"));
+        }
+        let dest = self.dir.join(format!("{original}.{}", name::EXT));
+        if dest.exists() {
+            return ToolOutput::err(format!("库里已经有 {original}，不覆盖"));
+        }
+        match std::fs::rename(&src, &dest) {
+            Ok(()) => ToolOutput::ok(format!("已找回 {original}")),
+            Err(e) => ToolOutput::err(format!("找回失败：{e}")),
         }
     }
 
@@ -164,6 +187,16 @@ impl Sticker {
         }
         if !lib.ignored.is_empty() {
             s.push_str(&format!("\n另有 {} 个文件不符合命名规则，未使用：{}", lib.ignored.len(), lib.ignored.join("、")));
+        }
+        let mut trashed: Vec<String> = std::fs::read_dir(self.dir.join(TRASH_DIR))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.path().file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+            .collect();
+        if !trashed.is_empty() {
+            trashed.sort();
+            s.push_str(&format!("\n回收目录（已删除，可用 restore 找回）：{}", trashed.join("、")));
         }
         ToolOutput::ok(s)
     }
@@ -231,6 +264,7 @@ impl Tool for Sticker {
             "send" => self.send(&args),
             "list" => self.list(),
             "remove" => self.remove(&args),
+            "restore" => self.restore(&args),
             "save" => {
                 let (dir, inbox) = (self.dir.clone(), self.inbox.clone());
                 match tokio::task::spawn_blocking(move || save(&dir, inbox.as_deref(), &args)).await {
@@ -239,7 +273,7 @@ impl Tool for Sticker {
                     Err(e) => ToolOutput::err(format!("收藏中断：{e}")),
                 }
             }
-            other => ToolOutput::err(format!("未知 action `{other}`，可用 send、list、save、remove")),
+            other => ToolOutput::err(format!("未知 action `{other}`，可用 send、list、save、remove、restore")),
         }
     }
 }
@@ -354,6 +388,30 @@ mod tests {
         }
         assert!(call(&f.tool, json!({"action": "remove", "name": "shy-flower-bear"})).is_error, "删过的不能再删");
         assert!(call(&f.tool, json!({"action": "remove"})).is_error);
+        assert!(call(&f.tool, json!({"action": "list"})).text.contains("回收目录（已删除，可用 restore 找回）：shy-flower-bear"));
+
+        let back = call(&f.tool, json!({"action": "restore", "name": "shy-flower-bear"}));
+        assert!(!back.is_error, "{}", back.text);
+        assert_eq!(std::fs::read(f.root.join("stickers/shy-flower-bear.gif")).unwrap(), before, "找回原图");
+        assert!(call(&f.tool, json!({"action": "list"})).text.starts_with("共 2 张"));
+        assert!(call(&f.tool, json!({"action": "restore", "name": "shy-flower-bear"})).is_error, "回收目录里已经没有了");
+    }
+
+    /// 同名删两次不互相覆盖；找回时去掉序号放回原名，库里已有同名则拒绝。
+    #[test]
+    fn trash_keeps_same_name_deletions_apart() {
+        let f = fixture("trash", &["shy-flower-bear.gif"]);
+        let lib = f.root.join("stickers");
+        let first = std::fs::read(lib.join("shy-flower-bear.gif")).unwrap();
+        call(&f.tool, json!({"action": "remove", "name": "shy-flower-bear"}));
+        std::fs::write(lib.join("shy-flower-bear.gif"), a_gif(77)).unwrap();
+        call(&f.tool, json!({"action": "remove", "name": "shy-flower-bear"}));
+        assert_eq!(std::fs::read(lib.join(".trash/shy-flower-bear.gif")).unwrap(), first);
+        assert_eq!(std::fs::read(lib.join(".trash/shy-flower-bear_2.gif")).unwrap(), a_gif(77));
+        assert!(!call(&f.tool, json!({"action": "restore", "name": "shy-flower-bear_2"})).is_error);
+        assert_eq!(std::fs::read(lib.join("shy-flower-bear.gif")).unwrap(), a_gif(77), "按原名放回");
+        assert!(call(&f.tool, json!({"action": "restore", "name": "shy-flower-bear"})).text.contains("不覆盖"));
+        assert!(call(&f.tool, json!({"action": "restore", "name": "../../x"})).is_error);
     }
 
     #[test]
