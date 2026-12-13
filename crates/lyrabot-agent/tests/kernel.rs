@@ -553,3 +553,34 @@ async fn compaction_counts_fixed_system_prefix() {
     let last = p.reqs().pop().unwrap();
     assert!(last.messages[0].text().starts_with(SUMMARY_PREFIX), "压缩后的请求应带摘要");
 }
+
+/// 按参数返回表情包或普通媒体的工具。
+struct Emits(ToolSpec);
+#[async_trait]
+impl Tool for Emits {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+    async fn call(&self, _ctx: ToolCtx, args: serde_json::Value) -> ToolOutput {
+        let path = std::path::PathBuf::from(args["path"].as_str().unwrap_or_default());
+        if args["sticker"].as_bool() == Some(true) {
+            ToolOutput { text: "ok".into(), sticker: Some(path), ..Default::default() }
+        } else {
+            ToolOutput { text: "ok".into(), media: vec![path], ..Default::default() }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sticker_is_kept_apart_from_media_and_last_one_wins() {
+    let tool = Emits(ToolSpec { name: "emit".into(), description: "t".into(), parameters: serde_json::json!({"type":"object"}) });
+    let p = Fake::new(vec![
+        calls(vec![call("1", "emit", r#"{"sticker":true,"path":"shy.gif"}"#), call("2", "emit", r#"{"path":"photo.png"}"#)]),
+        calls(vec![call("3", "emit", r#"{"sticker":true,"path":"cry.gif"}"#)]),
+        Message::assistant("done"),
+    ]);
+    let (k, spec, sid) = setup(p, vec![Arc::new(tool)], 100_000).await;
+    let out = k.run_turn(&spec, sid, go(), &Queues::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(out.media, [std::path::PathBuf::from("photo.png")], "表情包不混进普通媒体");
+    assert_eq!(out.sticker, Some(std::path::PathBuf::from("cry.gif")), "一轮只发一张表情包，以最后一次为准");
+}

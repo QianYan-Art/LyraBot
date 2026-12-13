@@ -98,10 +98,13 @@ async fn gateway_and_send_contract() {
     qq.send(Outbound::text("第二段")).await.unwrap();
     let img = dir.join("a.png");
     std::fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
-    qq.send(Outbound { text: String::new(), media: vec![img] }).await.unwrap();
+    qq.send(Outbound { media: vec![img.clone()], ..Default::default() }).await.unwrap();
+    // 回复窗口内的表情包照常作为被动回复发出
+    qq.send(Outbound { sticker: Some(img), ..Default::default() }).await.unwrap();
     let reqs = http.received_requests().await.unwrap();
     let sent: Vec<Value> = reqs.iter().filter(|r| r.url.path() == "/v2/users/OPENID1/messages").map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 4);
+    assert_eq!((sent[3]["msg_type"].clone(), sent[3]["msg_id"].clone(), sent[3]["msg_seq"].clone()), (json!(7), json!("MSG1"), json!(4)));
     assert_eq!((sent[0]["msg_id"].clone(), sent[0]["msg_seq"].clone(), sent[0]["content"].clone()), (json!("MSG1"), json!(1), json!("第一段")));
     assert_eq!(sent[1]["msg_seq"], 2);
     assert_eq!((sent[2]["msg_type"].clone(), sent[2]["media"]["file_info"].clone(), sent[2]["msg_seq"].clone()), (json!(7), json!("FI"), json!(3)));
@@ -174,6 +177,42 @@ async fn failed_proactive_send_returns_quota() {
     assert!(qq.send(Outbound::text("后台任务完成了")).await.is_err(), "服务端错误如实上报");
     let used: u32 = store.call(|c| Ok(c.query_row("SELECT coalesce(sum(used), 0) FROM quota", [], |r| r.get(0))?)).await.unwrap();
     assert_eq!(used, 0, "没发出去的主动消息不占额度");
+}
+
+/// 表情包只是语气点缀：没有回复窗口或上传失败时直接放弃，不走主动消息、不占额度、不进发件箱、不发失败说明。
+#[tokio::test]
+async fn sticker_never_uses_proactive_quota_or_outbox() {
+    for upload_status in [200u16, 500] {
+        let http = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/token")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "T", "expires_in": 7200}))).mount(&http).await;
+        Mock::given(method("POST")).and(path("/v2/users/OPENID1/messages")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "x"}))).mount(&http).await;
+        Mock::given(method("POST")).and(path("/v2/users/OPENID1/files")).respond_with(ResponseTemplate::new(upload_status).set_body_json(json!({"file_info": "FI"}))).mount(&http).await;
+        let dir = std::env::temp_dir().join(format!("lyrabot-qq-sticker-{}-{upload_status}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = QqConfig {
+            app_id: "APP".into(),
+            secret: Secret::new("S"),
+            allowed_users: vec!["OPENID1".into()],
+            api_base: http.uri(),
+            token_url: format!("{}/token", http.uri()),
+            reply_window_min: 60,
+            max_replies: 5,
+            proactive_monthly_quota: 4,
+            inbox_dir: dir.join("inbox"),
+        };
+        let store = Store::in_memory().unwrap();
+        let qq = QqPlatform::new(cfg, store.clone());
+        let sticker = dir.join("shy-cat.gif");
+        std::fs::write(&sticker, b"GIF89a\x10\x00\x10\x00\x00\x00\x00;").unwrap();
+        let res = qq.send(Outbound { sticker: Some(sticker), ..Default::default() }).await.unwrap();
+        assert_eq!(res, Delivery::Sent, "放弃的表情包不算待补发");
+        let msgs = http.received_requests().await.unwrap().iter().filter(|r| r.url.path().ends_with("/messages")).count();
+        assert_eq!(msgs, 0, "上传状态 {upload_status}：没有回复窗口时不发主动消息，也不发失败说明");
+        let used: u32 = store.call(|c| Ok(c.query_row("SELECT coalesce(sum(used), 0) FROM quota", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(used, 0);
+        assert!(store.outbox_list("qq").await.unwrap().is_empty(), "表情包不进发件箱");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

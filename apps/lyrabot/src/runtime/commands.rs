@@ -498,6 +498,7 @@ mod tests {
                     usage: lyrabot_core::Usage { prompt_tokens: 100, completion_tokens: 10, cached_tokens: 80, ..Default::default() },
                     reason: lyrabot_core::StopReason::Cancelled,
                     media: Vec::new(),
+                    sticker: None,
                     unconsumed: Vec::new(),
                     inputs_saved: false,
                     error: None,

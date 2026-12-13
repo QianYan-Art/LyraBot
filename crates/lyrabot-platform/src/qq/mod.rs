@@ -262,6 +262,16 @@ impl QqPlatform {
             tracing::info!("忽略非授权用户的 QQ 消息");
             return;
         }
+        // 附件元数据（不含下载地址），用于核对 QQ 实际下发的表情包、图片格式
+        for a in d["attachments"].as_array().into_iter().flatten() {
+            tracing::info!(
+                content_type = a["content_type"].as_str().unwrap_or_default(),
+                width = a["width"].as_u64(),
+                height = a["height"].as_u64(),
+                size = a["size"].as_u64(),
+                "收到 QQ 附件"
+            );
+        }
         {
             let mut st = self.st();
             if st.seen.contains(&p.msg_id) {
@@ -279,7 +289,7 @@ impl QqPlatform {
             let mut saved: Vec<inbound::Download> = Vec::new();
             for a in &p.attachments {
                 saved.push(match a {
-                    inbound::Attachment::Image { url, ext } => api.download(url, &dir, &format!("image.{ext}")).await,
+                    inbound::Attachment::Image { url, ext, .. } => api.download(url, &dir, &format!("image.{ext}")).await,
                     inbound::Attachment::Video { url, name } | inbound::Attachment::File { url, name } => api.download(url, &dir, name).await,
                     inbound::Attachment::Voice { .. } => inbound::Download::Failed,
                 });

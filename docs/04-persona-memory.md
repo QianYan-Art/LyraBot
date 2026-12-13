@@ -118,7 +118,7 @@ use = "聊到过去的事、家庭、成长经历或世界观背景时"
 
 - 分段：优先按空行；单段超过 120 字再按句末标点切；含代码块不拆；合并到至多 `max_segments`（默认 4）。段间延迟 = 400 ms + 30 ms/字，限定在 1–2.5 s（下限防止 QQ 把间隔过短的相邻消息合并成一个气泡）。流式平台（CLI）不分段；`lyrabot --no-stream` 可在本地模拟 QQ。
 - `/stop` 同时停止当前轮并丢弃待合并缓冲；内核队列里未注入的插话在被打断时并回缓冲。人格一轮在独立任务里执行，panic 也会复位阶段。
-- 表情：`sticker(emotion, hint?)` 工具；扫描 `<stickers_dir>`（默认 `<data_dir>/stickers`），按“情绪-场景-角色”文件名索引，情绪清单写进工具说明；图片随回复文字之后发送。目录为空时不暴露该工具。
+- 表情：`sticker` 工具管理 `<stickers_dir>`（默认 `<data_dir>/stickers`）里的表情包库，文件名即索引，规则只在 `sticker/name.rs` 一处定义：`情绪-内容-角色.gif`，三段、全部英文小写，段内多词用 `_` 连接；情绪只能取 19 个固定词（happy laugh love shy cheer chill bored tired sad cry angry pouty shock numb helpless serious tease praise admire），内容写图上的字或动作，角色写外观。库里只存 GIF：实测 QQ 把 GIF 显示成表情（进表情查看页），静态 JPG/PNG 显示成普通图片。不合规或非 GIF 的文件不使用，启动时记警告，`list` 里也会列出。`send`（默认）按 emotion 随机挑、hint 匹配内容或角色，或按 name 精确发送；`list` 按情绪分组列出全部名字；`save` 把对方发来的图片收藏进库：image 填入站说明〔表情包 文件名〕或〔图片 文件名〕里的文件名（只在入站目录里找），模型选情绪并用英文写内容和角色，程序规范成三段名；GIF 原样保存；其他格式缩到长边 512 内再转（`sticker/gif.rs`）：静态 PNG/JPEG/WebP 转单帧 GIF，动态 PNG（APNG）与动态 WebP 逐帧转成循环 GIF 动图并保留帧时长（超过 300 帧拒绝）；原图不超过 20 MB、结果不超过 9 MB；同一张图不重复收藏，重名时内容段加 `_2` 等序号。`remove` 按 name 删除，文件移到库目录下的 `.trash/` 而不是直接删掉，误删可手动找回；说明里要求只在对方明确要删时使用。每次调用重新扫描目录，工具说明不含库存清单，保持字节稳定；库为空也注册。表情包与图片、语音等媒体分开投递：一轮只发最后一张，排在媒体之后，只走当下的回复窗口（见 07 第 2 节）。
 - 参数位于配置 `[persona.pacer]`：`debounce_ms`、`max_wait_ms`、`max_segments`。
 
 ## 3. 学习与记忆（learner + consolidate）

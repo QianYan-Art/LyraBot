@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 fn reply(v: Value, media: Vec<PathBuf>) -> ToolOutput {
     let is_error = v["ok"] == false;
-    ToolOutput { text: serde_json::to_string(&v).unwrap_or_default(), is_error, media }
+    ToolOutput { text: serde_json::to_string(&v).unwrap_or_default(), is_error, media, ..Default::default() }
 }
 
 fn fail(state: &str, msg: &str) -> ToolOutput {

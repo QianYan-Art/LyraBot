@@ -70,10 +70,8 @@ impl PersonaKit {
         tools.push(Arc::new(DelegateTool::new(sup.clone(), c)));
         tools.push(Arc::new(AgentCtlTool::new(sup.clone())));
         tools.push(Arc::new(memory));
-        match lyrabot_persona::Sticker::scan(&pc.stickers_dir) {
-            Some(s) => tools.push(Arc::new(s)),
-            None => tracing::info!(dir = %pc.stickers_dir.display(), "表情包目录不存在或为空，不启用 sticker"),
-        }
+        // 库为空也注册：收藏进来的表情包随即可用
+        tools.push(Arc::new(lyrabot_persona::Sticker::new(pc.stickers_dir.clone(), c.qq.as_ref().map(|q| q.inbox_dir.clone()))));
         Ok(Self { persona, tools })
     }
 }
@@ -613,20 +611,21 @@ impl Runtime {
                 }
             }
         }
-        if !o.media.is_empty() {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                _ = stop.cancelled() => return,
-            }
-            // 媒体逐个上传可能较久：/stop 时放弃尚未发出的部分（已发出的保留）
-            tokio::select! {
-                r = platform.send(Outbound { text: String::new(), media: o.media }) => {
-                    if matches!(r, Ok(Delivery::Deferred)) {
-                        self.mark_undelivered();
-                    }
+        if o.media.is_empty() && o.sticker.is_none() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = stop.cancelled() => return,
+        }
+        // 媒体逐个上传可能较久：/stop 时放弃尚未发出的部分（已发出的保留）；表情包排在媒体之后
+        tokio::select! {
+            r = platform.send(Outbound { text: String::new(), media: o.media, sticker: o.sticker }) => {
+                if matches!(r, Ok(Delivery::Deferred)) {
+                    self.mark_undelivered();
                 }
-                _ = stop.cancelled() => {}
             }
+            _ = stop.cancelled() => {}
         }
     }
 

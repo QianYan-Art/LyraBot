@@ -215,7 +215,7 @@ impl Tool for Mail {
         if !media.is_empty() {
             text.push_str(&format!("\n已准备发送 {} 个文件。", media.len()));
         }
-        ToolOutput { text, is_error: !ok, media }
+        ToolOutput { text, is_error: !ok, media, ..Default::default() }
     }
 }
 

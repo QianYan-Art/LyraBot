@@ -38,6 +38,8 @@ impl Inbound {
 pub struct Outbound {
     pub text: String,
     pub media: Vec<PathBuf>,
+    /// 表情包：在媒体之后发出；当下没有通道就放弃，不进发件箱
+    pub sticker: Option<PathBuf>,
 }
 
 impl Outbound {

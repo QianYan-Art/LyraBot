@@ -111,7 +111,7 @@ impl Speak {
         }
         wav_ok(&bytes).map_err(|e| format!("工作站{e}"))?;
         let path = save(&c.tools.media_dir, "voice", "wav", &bytes).await.map_err(|e| format!("保存语音失败：{e}"))?;
-        Ok(ToolOutput { text: "语音已生成，会随回复发出。".into(), is_error: false, media: vec![path] })
+        Ok(ToolOutput { text: "语音已生成，会随回复发出。".into(), is_error: false, media: vec![path], ..Default::default() })
     }
 }
 

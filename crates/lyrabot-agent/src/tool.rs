@@ -28,6 +28,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// 需要投递给用户的媒体（走平台投递通道，不靠文本标签）
     pub media: Vec<PathBuf>,
+    /// 随回复发出的表情包：与媒体分开投递，发不出去就放弃，不补发、不报错给用户
+    pub sticker: Option<PathBuf>,
 }
 
 impl ToolOutput {

@@ -85,13 +85,13 @@ impl Courier {
     pub(crate) async fn send(&self, out: Outbound) -> SendResult {
         let mut delivery = Delivery::Sent;
         let text = out.text.trim();
-        if !text.is_empty() && let Sent::NoRoute = self.route(text_body(text)).await? {
+        if !text.is_empty() && let Sent::NoRoute = self.route(true, text_body(text)).await? {
             self.defer_text(text).await?;
             delivery = Delivery::Deferred;
         }
         for m in &out.media {
             let res = match self.upload(m).await {
-                Ok(body) => self.route(body).await,
+                Ok(body) => self.route(true, body).await,
                 Err(e) => Err(e),
             };
             match res {
@@ -103,14 +103,30 @@ impl Courier {
                 Err(e) => {
                     tracing::warn!(error = %e.message, path = %m.display(), "QQ 媒体发送失败");
                     let note = format!("（有个文件没发出去：{}）", e.message);
-                    if let Ok(Sent::NoRoute) = self.route(text_body(&note)).await {
+                    if let Ok(Sent::NoRoute) = self.route(true, text_body(&note)).await {
                         self.defer_text(&note).await?;
                         delivery = Delivery::Deferred;
                     }
                 }
             }
         }
+        if let Some(p) = &out.sticker {
+            self.send_sticker(p).await;
+        }
         Ok(delivery)
+    }
+
+    /// 表情包只是语气点缀：只走当下的回复窗口，不占主动额度、不进发件箱，失败也不另行告知用户。
+    async fn send_sticker(&self, path: &Path) {
+        let res = match self.upload(path).await {
+            Ok(body) => self.route(false, body).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(Sent::Delivered) => {}
+            Ok(Sent::NoRoute) => tracing::info!("没有可用的回复窗口，表情包不补发"),
+            Err(e) => tracing::warn!(error = %e.message, path = %path.display(), "表情包发送失败"),
+        }
     }
 
     /// 补发发件箱。新的被动窗口打开后调用；与其他补发串行执行。
@@ -150,7 +166,7 @@ impl Courier {
                 return;
             }
             if let Some(h) = header.take()
-                && !matches!(self.route(text_body(&h)).await, Ok(Sent::Delivered))
+                && !matches!(self.route(true, text_body(&h)).await, Ok(Sent::Delivered))
             {
                 return;
             }
@@ -161,7 +177,7 @@ impl Courier {
                 continue;
             }
             let res = match self.upload(&path).await {
-                Ok(body) => self.route(body).await,
+                Ok(body) => self.route(true, body).await,
                 Err(e) => Err(e),
             };
             match res {
@@ -183,7 +199,7 @@ impl Courier {
             return true;
         }
         let (ids, texts) = std::mem::take(batch);
-        match self.route(text_body(&texts.join("\n\n"))).await {
+        match self.route(true, text_body(&texts.join("\n\n"))).await {
             Ok(Sent::Delivered) => {
                 self.forget(ids).await;
                 true
@@ -232,9 +248,10 @@ impl Courier {
     }
 
     /// 选择通道发送一段载荷；没有通道时返回 `NoRoute`，由调用方决定是否入发件箱。
-    async fn route(&self, body: Value) -> Result<Sent, SendError> {
+    /// `allow_proactive` 为假时只用被动/事件回复窗口，不占主动消息额度。
+    async fn route(&self, allow_proactive: bool, body: Value) -> Result<Sent, SendError> {
         // 被动/事件锚点优先；轮到主动消息时再原子占用本月额度，并发发送也不会超额
-        let mut route = self.state.lock().expect("qq 状态锁中毒").reply.route(now_ms(), true);
+        let mut route = self.state.lock().expect("qq 状态锁中毒").reply.route(now_ms(), allow_proactive);
         let key = quota_key();
         if route == Route::Proactive {
             let cap = self.api.cfg().proactive_monthly_quota;

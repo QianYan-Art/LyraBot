@@ -61,6 +61,9 @@ impl Platform for CliPlatform {
         for m in &out.media {
             s.push_str(&format!("[媒体] {}\n", m.display()));
         }
+        if let Some(p) = &out.sticker {
+            s.push_str(&format!("[表情] {}\n", p.display()));
+        }
         s.push_str("> ");
         self.write(&s).await;
         Ok(Delivery::Sent)

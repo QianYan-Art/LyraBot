@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 aho-corasick = "1.1.5"
 async-trait = "0.1.92"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jiff = "0.2.39"
 lyrabot-agent = { version = "0.1.0", path = "../lyrabot-agent" }
 lyrabot-config = { version = "0.1.0", path = "../lyrabot-config" }
@@ -16,6 +17,7 @@ lyrabot-store = { version = "0.1.0", path = "../lyrabot-store" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt"] }
 tokio-util = "0.7.20"
 toml = "1.2.1"
 tracing = "0.1.44"

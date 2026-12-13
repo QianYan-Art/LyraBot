@@ -150,6 +150,8 @@ pub struct TurnOutcome {
     pub usage: Usage,
     /// 工具产出的待投递媒体
     pub media: Vec<std::path::PathBuf>,
+    /// 本轮要发的表情包（多次调用时只保留最后一张）
+    pub sticker: Option<std::path::PathBuf>,
     /// 尚未得到任何模型回应就被取消的输入（未落库），由调用方决定是否重新排队
     pub unconsumed: Vec<Message>,
     /// 本轮开始时传入的输入是否已经落库（得到过模型回应，或模型出错时为保留记录而写入）
@@ -261,6 +263,7 @@ impl Kernel {
         }
         let mut usage = Usage::default();
         let mut media = Vec::new();
+        let mut sticker = None;
         let mut last_text = String::new();
         let mut total_calls = 0u32;
         let mut last_sig: Option<String> = None;
@@ -387,6 +390,7 @@ impl Kernel {
             results.extend((run_n..assistant.tool_calls.len()).map(|_| ToolOutput::err("未执行：超过本轮工具调用上限")));
             for (call, out) in assistant.tool_calls.iter().zip(results) {
                 media.extend(out.media);
+                sticker = out.sticker.or(sticker);
                 self.persist(session, &Message::tool_result(&call.id, out.text, out.is_error)).await?;
             }
             if cancel.is_cancelled() {
@@ -401,7 +405,7 @@ impl Kernel {
 
         let end_text = error.as_ref().map_or_else(|| last_text.clone(), ToString::to_string);
         self.emit(AgentEvent::TurnEnd { session, reason: outcome_reason, text: end_text });
-        Ok(TurnOutcome { reason: outcome_reason, text: last_text, usage, media, unconsumed: unpersisted, inputs_saved, error })
+        Ok(TurnOutcome { reason: outcome_reason, text: last_text, usage, media, sticker, unconsumed: unpersisted, inputs_saved, error })
     }
 
     /// 读取会话在最近一次压缩点之后的有效上下文。

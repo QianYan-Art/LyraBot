@@ -144,7 +144,7 @@ impl ImageGenerate {
         if !notes.is_empty() {
             msg.push_str(&format!("注意：{}。", notes.join("；")));
         }
-        Ok(ToolOutput { text: msg, is_error: false, media: paths })
+        Ok(ToolOutput { text: msg, is_error: false, media: paths, ..Default::default() })
     }
 }
 
