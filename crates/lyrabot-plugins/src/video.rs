@@ -5,6 +5,7 @@
 //! 视频必须位于媒体目录或 QQ 收件目录内；超过内联上限或时长超过 10 分钟时先用 ffmpeg 压到 480p、每秒 2 帧（结果缓存在媒体目录，随媒体清理回收）。
 
 use crate::Host;
+use crate::media::{Denied, within};
 use async_trait::async_trait;
 use lyrabot_agent::{Concurrency, Tool, ToolCtx, ToolOutput};
 use lyrabot_core::{ContentPart, Effort, Message, Role, ToolSpec};
@@ -48,7 +49,10 @@ impl WatchVideo {
         if let Some(q) = &c.qq {
             roots.push(q.inbox_dir.as_path());
         }
-        let path = within(Path::new(raw.trim_start_matches("file://")), &roots)?;
+        let path = within(Path::new(raw.trim_start_matches("file://")), &roots).map_err(|d| match d {
+            Denied::Missing => "找不到这个视频文件".to_owned(),
+            Denied::Outside => "只能查看保存在媒体目录或收件目录里的视频".to_owned(),
+        })?;
         let question = args.get("question").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("概括这段视频的内容。");
         let pcfg = c.provider(&c.persona.provider).ok_or("主对话模型提供方未配置")?;
         let model = c.tools.video_model.clone();
@@ -104,16 +108,6 @@ impl WatchVideo {
 
 fn path_str(p: &Path) -> Result<&str, String> {
     p.to_str().ok_or_else(|| "路径不是合法 UTF-8".to_owned())
-}
-
-/// 只允许读取给定目录（媒体目录、QQ 收件目录）内的普通文件，防止借工具读取任意文件。
-fn within(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
-    let p = path.canonicalize().map_err(|_| "找不到这个视频文件".to_owned())?;
-    let inside = roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| p.starts_with(r));
-    if !inside || !p.is_file() {
-        return Err("只能查看保存在媒体目录或收件目录里的视频".into());
-    }
-    Ok(p)
 }
 
 /// 视频时长（秒）；没有 ffprobe 或读不出时为 None。
@@ -199,7 +193,7 @@ impl Tool for WatchVideo {
 
 #[cfg(test)]
 mod tests {
-    use super::within;
+    use crate::media::within;
 
     #[test]
     fn cache_name_distinguishes_same_stem_and_replaced_content() {

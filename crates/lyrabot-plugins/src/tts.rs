@@ -32,9 +32,12 @@ const SCENES: [(&str, &str); 11] = [
     ("low_energy", "疲惫、低落"),
 ];
 const DEFAULT_SCENE: &str = "soft";
-/// 单次字数上限默认值：32 kHz 单声道 WAV 约 64 KB/秒，QQ 上传上限 9 MB 约 147 秒，
-/// 按实测约 7 字/秒，600 字约 90 秒、6 MB，给语速较慢的语气留出余量。
+/// 单次字数上限默认值：32 kHz 单声道 WAV 约 64 KB/秒，QQ 上传上限 9 MB 约 147 秒。
+/// 2026-12 实测约 5.45 字/秒、约 11.7 KB/字（469 字 → 86 秒、5.51 MB），600 字约 7 MB，
+/// 语速再慢 20% 约 8.5 MB 仍在上限内；上限不宜超过 700 字。
 const DEFAULT_MAX_CHARS: i64 = 600;
+/// 瞬时失败（5xx、连接中断）重试前的等待；超时与 4xx 不重试，以免长合成耗时翻倍。
+const RETRY_WAIT: Duration = Duration::from_secs(3);
 
 /// 去掉念不出来的字符：表情（会让工作站合成失败）与 Markdown 标记（会被当成停顿或读出声）。
 fn speakable(text: &str) -> String {
@@ -87,31 +90,47 @@ impl Speak {
         }
         let body = json!({"text": text, "media_type": "wav", "streaming_mode": false, "scene": scene});
         let url = format!("{}{}", p.req("base_url")?.trim_end_matches('/'), p.str("endpoint").unwrap_or("/tts"));
-        let resp = self
-            .host
-            .http
-            .post(&url)
-            .timeout(Duration::from_secs(p.int("timeout_s", 300) as u64))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    "连不上语音工作站（可能离线或转发未建立）".to_owned()
-                } else if e.is_timeout() {
-                    "语音生成超时".to_owned()
-                } else {
-                    format!("语音请求失败：{e}")
+        let timeout = Duration::from_secs(p.int("timeout_s", 300) as u64);
+        let mut retried = false;
+        let bytes = loop {
+            match self.synthesize(&url, &body, timeout).await {
+                Ok(b) => break b,
+                Err((msg, true)) if !retried => {
+                    retried = true;
+                    tracing::warn!(provider = %p.name, error = %msg, "语音合成瞬时失败，稍后重试一次");
+                    tokio::time::sleep(RETRY_WAIT).await;
                 }
-            })?;
-        let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if !status.is_success() {
-            return Err(format!("语音工作站返回 HTTP {status}：{}", String::from_utf8_lossy(&bytes).chars().take(200).collect::<String>()));
-        }
+                Err((msg, _)) => return Err(msg),
+            }
+        };
         wav_ok(&bytes).map_err(|e| format!("工作站{e}"))?;
         let path = save(&c.tools.media_dir, "voice", "wav", &bytes).await.map_err(|e| format!("保存语音失败：{e}"))?;
         Ok(ToolOutput { text: "语音已生成，会随回复发出。".into(), is_error: false, media: vec![path], ..Default::default() })
+    }
+
+    /// 请求一次合成。失败时返回（说明，是否值得重试）：仅 5xx 与连接失败/中断算瞬时错误，超时与 4xx 不算。
+    async fn synthesize(&self, url: &str, body: &Value, timeout: Duration) -> Result<Vec<u8>, (String, bool)> {
+        let transient = |e: &reqwest::Error| !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body());
+        let resp = self.host.http.post(url).timeout(timeout).json(body).send().await.map_err(|e| {
+            let msg = if e.is_connect() {
+                "连不上语音工作站（可能离线或转发未建立）".to_owned()
+            } else if e.is_timeout() {
+                "语音生成超时".to_owned()
+            } else {
+                format!("语音请求失败：{e}")
+            };
+            (msg, transient(&e))
+        })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| {
+            let msg = if e.is_timeout() { "语音生成超时".to_owned() } else { format!("读取语音失败：{e}") };
+            (msg, transient(&e))
+        })?;
+        if !status.is_success() {
+            let msg = format!("语音工作站返回 HTTP {status}：{}", String::from_utf8_lossy(&bytes).chars().take(200).collect::<String>());
+            return Err((msg, status.is_server_error()));
+        }
+        Ok(bytes.to_vec())
     }
 }
 

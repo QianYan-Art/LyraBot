@@ -58,7 +58,12 @@ impl WebSearch {
             .send()
             .await
             .map_err(|e| format!("搜索请求失败：{e}"))?;
-        let v: Value = resp.json().await.map_err(|e| format!("搜索返回无法解析：{e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("搜索接口返回 HTTP {status}：{}", text.chars().take(300).collect::<String>()));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("搜索返回无法解析（HTTP {status}）：{e}"))?;
         let r = v.get("Response").ok_or("搜索返回缺少 Response")?;
         if let Some(e) = r.get("Error") {
             return Err(format!("搜索失败：{} {}", e["Code"].as_str().unwrap_or(""), e["Message"].as_str().unwrap_or("")));

@@ -15,6 +15,42 @@ pub async fn save(dir: &Path, prefix: &str, ext: &str, bytes: &[u8]) -> std::io:
 
 pub use lyrabot_core::media::image_info;
 
+/// [`within`] 拒绝的原因。
+#[derive(Debug)]
+pub enum Denied {
+    /// 路径不存在或无法解析
+    Missing,
+    /// 不在允许目录内，或不是普通文件
+    Outside,
+}
+
+/// 只允许读取给定目录（媒体目录、QQ 收件目录等）内的普通文件，防止借工具读取任意文件。
+/// 比较的是解析符号链接与 `..` 之后的真实路径；不存在的允许目录跳过。
+pub fn within(path: &Path, roots: &[&Path]) -> Result<PathBuf, Denied> {
+    let p = path.canonicalize().map_err(|_| Denied::Missing)?;
+    let inside = roots.iter().filter_map(|r| r.canonicalize().ok()).any(|r| p.starts_with(r));
+    if !inside || !p.is_file() {
+        return Err(Denied::Outside);
+    }
+    Ok(p)
+}
+
+/// 按块读取响应体，累计超过 `limit` 字节立即中止，不先整块读入内存再判断。
+pub async fn read_capped(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    let too_big = || format!("响应体超过 {} MB 上限", limit / (1024 * 1024));
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_big());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取响应失败：{e}"))? {
+        if buf.len() + chunk.len() > limit {
+            return Err(too_big());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// 校验 WAV：RIFF/WAVE 头 + 找到 data 块且长度与实际一致（防止空音频或截断）。
 pub fn wav_ok(b: &[u8]) -> Result<(), &'static str> {
     if b.len() < 44 || !b.starts_with(b"RIFF") || &b[8..12] != b"WAVE" {

@@ -6,7 +6,7 @@ use lyrabot_plugins::{GrokFetch, GrokSearch, Host, ImageGenerate, Speak, WebSear
 use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn ctx() -> ToolCtx {
@@ -263,4 +263,166 @@ async fn yuanbao_search_uses_first_line_key() {
     let (h3, _d3) = host(&e.uri());
     let out = WebSearch::new(h3).call(ctx(), json!({"query": "x"})).await;
     assert!(out.is_error && out.text.contains("AuthFailure"));
+}
+
+/// 无 focus 读整页时提示长度上限：超出 12000 字的部分会被截掉，提前告知免得白生成。
+#[tokio::test]
+async fn grok_fetch_asks_to_stay_within_limit() {
+    let s = MockServer::start().await;
+    let body = [
+        format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"content": "正文"}, "finish_reason": "stop"}]})),
+        "data: [DONE]\n\n".to_owned(),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("12000 字以内"))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(body))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let (h, _dir) = host(&s.uri());
+    let out = GrokFetch::new(h).call(ctx(), json!({"url": "https://example.com/a"})).await;
+    assert!(!out.is_error, "{}", out.text);
+}
+
+/// 生成接口 5xx/429 自动重试一次；4xx 不重试。
+#[tokio::test]
+async fn image_retries_once_on_5xx_and_429() {
+    let s = MockServer::start().await;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png(1024, 1024));
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"b64_json": b64}]})))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let (h, _d) = host(&s.uri());
+    let out = ImageGenerate::new(h).call(ctx(), json!({"prompt": "x"})).await;
+    assert!(!out.is_error && out.media.len() == 1, "{}", out.text);
+
+    // 一直 429：只重试一次，共两次请求后报错
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(429).set_body_string("slow down")).expect(2).mount(&s).await;
+    let (h, _d) = host(&s.uri());
+    let out = ImageGenerate::new(h).call(ctx(), json!({"prompt": "x"})).await;
+    assert!(out.is_error && out.text.contains("429"), "{}", out.text);
+
+    // 400 不重试
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(400).set_body_string("bad prompt")).expect(1).mount(&s).await;
+    let (h, _d) = host(&s.uri());
+    let out = ImageGenerate::new(h).call(ctx(), json!({"prompt": "x"})).await;
+    assert!(out.is_error && out.text.contains("bad prompt"), "{}", out.text);
+}
+
+/// 结果图下载：非 2xx、不是图片、超过 20 MB 都报错，不把错误页当图片发出。
+#[tokio::test]
+async fn image_url_result_is_checked() {
+    let s = MockServer::start().await;
+    let url = |p: &str| format!("{}{p}", s.uri());
+    for (p, resp) in [
+        ("/gone.png", ResponseTemplate::new(404).set_body_string("not found")),
+        ("/page.png", ResponseTemplate::new(200).set_body_string("<html>error</html>")),
+        ("/big.png", ResponseTemplate::new(200).set_body_bytes(vec![0u8; 21 * 1024 * 1024])),
+        ("/ok.png", ResponseTemplate::new(200).set_body_bytes(png(1024, 1024))),
+    ] {
+        Mock::given(method("GET")).and(path(p)).respond_with(resp).mount(&s).await;
+    }
+    for (p, want) in [("/gone.png", "404"), ("/page.png", "不是可识别的图片"), ("/big.png", "20 MB")] {
+        let g = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"url": url(p)}]}))).mount(&g).await;
+        let (h, _d) = host(&g.uri());
+        let out = ImageGenerate::new(h).call(ctx(), json!({"prompt": "x"})).await;
+        assert!(out.is_error && out.text.contains(want), "{p}: {}", out.text);
+        assert!(out.media.is_empty());
+    }
+    // b64 里不是图片同样拒绝
+    let g = MockServer::start().await;
+    let junk = base64::engine::general_purpose::STANDARD.encode(b"<html>oops</html>");
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"b64_json": junk}]}))).mount(&g).await;
+    let (h2, _d2) = host(&g.uri());
+    let out = ImageGenerate::new(h2).call(ctx(), json!({"prompt": "x"})).await;
+    assert!(out.is_error && out.text.contains("不是可识别的图片"), "{}", out.text);
+    // 正常图片照常保存
+    let g = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"url": url("/ok.png")}]}))).mount(&g).await;
+    let (h3, _d3) = host(&g.uri());
+    let out = ImageGenerate::new(h3).call(ctx(), json!({"prompt": "x"})).await;
+    assert!(!out.is_error && out.media.len() == 1, "{}", out.text);
+}
+
+/// 生成接口响应体超过 32 MB 时中止，不整块读入内存。
+#[tokio::test]
+async fn image_response_over_limit_is_rejected() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b' '; 33 * 1024 * 1024])).mount(&s).await;
+    let (h, _d) = host(&s.uri());
+    let out = ImageGenerate::new(h).call(ctx(), json!({"prompt": "x"})).await;
+    assert!(out.is_error && out.text.contains("32 MB"), "{}", out.text);
+}
+
+/// 本地参考图只允许媒体/收件/工作目录内的文件；目录外（含 .. 绕出）拒绝且不发请求。参考图 URL 也检查状态码。
+#[tokio::test]
+async fn image_input_paths_are_confined() {
+    let s = MockServer::start().await;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png(1024, 1024));
+    Mock::given(method("POST"))
+        .and(path("/v1/images/edits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"b64_json": b64}]})))
+        .expect(1)
+        .mount(&s)
+        .await;
+    Mock::given(method("GET")).and(path("/ref-missing.png")).respond_with(ResponseTemplate::new(404)).mount(&s).await;
+    let (h, dir) = host(&s.uri());
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    std::fs::write(dir.join("media/ref.png"), png(64, 64)).unwrap();
+    let g = ImageGenerate::new(h);
+
+    let outside = dir.join("k.txt");
+    let sneaky = dir.join("media").join("..").join("k.txt");
+    let file_url = format!("file://{}", outside.display());
+    for r in [outside.display().to_string(), sneaky.display().to_string(), file_url] {
+        let out = g.call(ctx(), json!({"prompt": "x", "input_images": [r]})).await;
+        assert!(out.is_error && out.text.contains("拒绝读取"), "{r}: {}", out.text);
+    }
+    let out = g.call(ctx(), json!({"prompt": "x", "input_images": [format!("{}/ref-missing.png", s.uri())]})).await;
+    assert!(out.is_error && out.text.contains("404"), "{}", out.text);
+
+    let out = g.call(ctx(), json!({"prompt": "改成水彩", "input_images": [dir.join("media/ref.png").display().to_string()]})).await;
+    assert!(!out.is_error, "{}", out.text);
+}
+
+/// 语音：5xx 重试一次后成功；4xx 不重试。
+#[tokio::test]
+async fn speak_retries_once_on_5xx_only() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(502).set_body_string("bridge down")).up_to_n_times(1).expect(1).mount(&s).await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_bytes(wav())).expect(1).mount(&s).await;
+    let (h, _d) = host(&s.uri());
+    let out = Speak::new(h).call(ctx(), json!({"text": "早安"})).await;
+    assert!(!out.is_error && out.media.len() == 1, "{}", out.text);
+
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(400).set_body_string("bad scene")).expect(1).mount(&s).await;
+    let (h, _d) = host(&s.uri());
+    let out = Speak::new(h).call(ctx(), json!({"text": "早安"})).await;
+    assert!(out.is_error && out.text.contains("400") && out.text.contains("bad scene"), "{}", out.text);
+}
+
+/// 搜索接口非 2xx 时报出状态码与正文，而不是笼统的解析失败。
+#[tokio::test]
+async fn web_search_reports_http_status() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(502).set_body_string("upstream wsa timeout")).mount(&s).await;
+    let (h, _d) = host(&s.uri());
+    let out = WebSearch::new(h).call(ctx(), json!({"query": "x"})).await;
+    assert!(out.is_error && out.text.contains("502") && out.text.contains("upstream wsa timeout"), "{}", out.text);
 }

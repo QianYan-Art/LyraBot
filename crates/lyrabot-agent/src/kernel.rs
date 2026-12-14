@@ -78,6 +78,48 @@ pub enum CompactOutcome {
 /// 自动压缩没压成后，上下文增长到失败时的这一倍数之前不再自动重试，避免每轮都白调一次模型。
 const COMPACT_RETRY_GROWTH: f64 = 1.1;
 
+/// 成功但耗时达到该值（毫秒）的工具调用记一条 info 日志，便于发现慢调用。
+const SLOW_TOOL_MS: u64 = 30_000;
+/// 失败日志里错误摘要的最大字符数。
+const ERROR_DIGEST_CHARS: usize = 200;
+
+/// 工具调用结束的结构化日志：失败记 warn（附脱敏截断的错误摘要），成功但慢记 info。
+fn log_tool_end(name: &str, out: &ToolOutput, ms: u64) {
+    if out.is_error {
+        tracing::warn!(tool = name, ms, error = %error_digest(&out.text), "工具调用失败");
+    } else if ms >= SLOW_TOOL_MS {
+        tracing::info!(tool = name, ms, "工具调用较慢");
+    }
+}
+
+/// 错误摘要：压成单行，遮盖疑似凭据（Bearer 后的值、sk- 开头的值、key=/token=/secret=/password= 的值），截断到 [`ERROR_DIGEST_CHARS`]。
+fn error_digest(text: &str) -> String {
+    const MARKERS: [&str; 4] = ["key=", "token=", "secret=", "password="];
+    let mut words = Vec::new();
+    let mut after_bearer = false;
+    for w in text.split_whitespace() {
+        let masked = if after_bearer {
+            "***".to_owned()
+        } else if w.starts_with("sk-") {
+            "sk-***".to_owned()
+        } else {
+            let lower = w.to_ascii_lowercase();
+            match MARKERS.iter().filter_map(|m| lower.find(m).map(|i| i + m.len())).min() {
+                // 只遮盖到参数分隔符为止，保留后面的非敏感部分
+                Some(i) => {
+                    let end = w[i..].find(['&', ',', ';', '"', '\'']).map_or(w.len(), |e| i + e);
+                    format!("{}***{}", &w[..i], &w[end..])
+                }
+                None => w.to_owned(),
+            }
+        };
+        after_bearer = w.eq_ignore_ascii_case("bearer");
+        words.push(masked);
+    }
+    let line = words.join(" ");
+    if line.chars().count() <= ERROR_DIGEST_CHARS { line } else { format!("{}…", line.chars().take(ERROR_DIGEST_CHARS).collect::<String>()) }
+}
+
 /// 一轮对话所需的全部"人格/编排"输入。
 #[derive(Clone)]
 pub struct TurnSpec {
@@ -480,13 +522,9 @@ impl Kernel {
                 Err(_) => ToolOutput::err("已取消"),
             },
         };
-        self.emit(AgentEvent::ToolEnd {
-            session,
-            call_id: call.id.clone(),
-            name: call.name.clone(),
-            is_error: out.is_error,
-            ms: started.elapsed().as_millis() as u64,
-        });
+        let ms = started.elapsed().as_millis() as u64;
+        log_tool_end(&call.name, &out, ms);
+        self.emit(AgentEvent::ToolEnd { session, call_id: call.id.clone(), name: call.name.clone(), is_error: out.is_error, ms });
         out
     }
 
@@ -603,4 +641,19 @@ pub fn wire_messages(mut ctx: Vec<CtxMessage>, transient: Option<&str>) -> Vec<M
         c.message.tail = Some(t.to_owned());
     }
     ctx.into_iter().map(|c| c.message.wire()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_digest;
+
+    #[test]
+    fn error_digest_is_single_line_masked_and_clipped() {
+        assert_eq!(error_digest("搜索接口返回 HTTP 500\n内部错误"), "搜索接口返回 HTTP 500 内部错误");
+        assert_eq!(error_digest("Authorization: Bearer abc123 失败"), "Authorization: Bearer *** 失败");
+        assert_eq!(error_digest("invalid sk-live-XYZ"), "invalid sk-***");
+        assert_eq!(error_digest("GET https://a.cn/x?api_key=SECRET&q=1"), "GET https://a.cn/x?api_key=***&q=1");
+        let long = error_digest(&"错".repeat(500));
+        assert_eq!(long.chars().count(), 201, "截断到 200 字并加省略号");
+    }
 }

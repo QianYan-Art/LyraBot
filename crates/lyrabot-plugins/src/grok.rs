@@ -20,7 +20,6 @@ const FETCH_PROMPT: &str = "# 角色: 网页内容获取器\n\n获取网页内�
 /// 流式的响应头立即返回，不受该限制。
 async fn chat(host: &Host, system: &str, user: String, cancel: &CancellationToken) -> Result<Reply, String> {
     let (c, p) = host.active("grok", "openai_chat")?;
-    // 只由总时长 timeout_s 约束：首字节与流空闲上限放宽到同一值，避免默认 90 秒空闲先于总超时触发
     let total_s = p.int("timeout_s", 120) as u64;
     let cfg = ProviderConfig {
         id: format!("plugin-grok:{}", p.name),
@@ -30,7 +29,7 @@ async fn chat(host: &Host, system: &str, user: String, cancel: &CancellationToke
         user_agent: None,
         effort_map: Default::default(),
         models: Default::default(),
-        timeouts: Timeouts { first_byte_s: total_s, idle_s: total_s, ..Timeouts::default() },
+        timeouts: stage_timeouts(total_s),
     };
     let provider = lyrabot_llm::build(&cfg).map_err(|e| format!("grok 客户端初始化失败：{e}"))?;
     let req = ChatRequest {
@@ -58,6 +57,16 @@ async fn chat(host: &Host, system: &str, user: String, cancel: &CancellationToke
         return Err("grok 返回中没有内容".into());
     }
     Ok(Reply { text, truncated: out.finish == FinishReason::Length })
+}
+
+/// 首字节上限（秒）：实测响应头约 1.8 秒；取 15 秒，使内核的 3 次尝试加退避能落在 120 秒总预算内，卡住的连接真能重试。
+const FIRST_BYTE_S: u64 = 15;
+/// 流空闲上限（秒）：实测联网检索时正文前静默 9.5–15.6 秒，取约 3 倍。
+const IDLE_S: u64 = 45;
+
+/// 分段超时：首字节与流空闲各有上限，且都不超过总时长 timeout_s（总时长由 [`chat`] 的外层计时约束）。
+fn stage_timeouts(total_s: u64) -> Timeouts {
+    Timeouts { first_byte_s: FIRST_BYTE_S.min(total_s), idle_s: IDLE_S.min(total_s), ..Timeouts::default() }
 }
 
 /// grok 的回答；`truncated` 表示模型输出达到长度上限被截断。
@@ -153,7 +162,8 @@ impl Tool for GrokFetch {
         let focus = args.get("focus").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty());
         let user = match focus {
             Some(f) => format!("{url}\n\n只提取与「{f}」相关的段落、列表、表格或代码，保留原文措辞与关键数据，去掉导航、广告和页脚；不超过 3000 字。"),
-            None => format!("{url}\n\n获取并返回结构化 Markdown，去掉导航、广告和页脚。"),
+            // 超出 FETCH_LIMIT 的部分会被截掉，提前告知以免无谓生成（实测整页可达 2.6 万字、耗时近 1 分钟）
+            None => format!("{url}\n\n获取并返回结构化 Markdown，去掉导航、广告和页脚；输出尽量控制在约 {FETCH_LIMIT} 字以内。"),
         };
         match chat(&self.host, FETCH_PROMPT, user, &ctx.cancel).await {
             Ok(r) => ToolOutput::ok(r.note(clip(&r.text, FETCH_LIMIT))),
@@ -186,7 +196,19 @@ pub(crate) fn clip(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::render_search;
+    use super::{render_search, stage_timeouts};
+
+    #[test]
+    fn stage_timeouts_capped_by_total() {
+        let t = stage_timeouts(120);
+        assert_eq!((t.first_byte_s, t.idle_s), (15, 45));
+        // 首字节 15 秒 × 3 次 + 退避 1 + 2 秒仍在 120 秒总预算内，重试真能发生
+        assert!(t.first_byte_s * 3 + 3 < 120);
+        let t = stage_timeouts(30);
+        assert_eq!((t.first_byte_s, t.idle_s), (15, 30), "空闲上限不超过总时长");
+        let t = stage_timeouts(10);
+        assert_eq!((t.first_byte_s, t.idle_s), (10, 10));
+    }
 
     #[test]
     fn grok_results_become_compact_list() {
