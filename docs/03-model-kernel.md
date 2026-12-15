@@ -16,7 +16,7 @@
 - 模型选择与套餐（2026-12-09）：当前最低档 Kimi Code 套餐实测只有 `kimi-for-coding` 可用，`k3.1-pro`、`k3.1-pro-highspeed`、`kimi-for-coding-highspeed` 都返回 403“当前订阅无权使用”。因此在升级套餐之前，主对话为 `kimi-for-coding`、思考 high，后台执行者与专员为 `kimi-for-coding`、思考 low，学习为 `kimi-for-coding`、思考 low。k3、k3-256k 于 2026-12-18 下架，已从配置的模型目录删除；目录中仍保留 `k3.1-pro` 与 `kimi-for-coding-highspeed`，以便升级后只改 `persona.model` 一行。会话记着已删除的模型时，续用、切换会话与每轮请求都会自动改用 `persona.model` 并写回会话（`Runtime::session_model`）。所有模型都是 1M 或 256K 窗口，主对话由 `persona.context_window`（默认 262144，即 256K）限住，见第 2.3 节。
 - 思考等级：参数名 `reasoning_effort`，只接受 `low/high/max`。配置 `effort_map`：low→low、medium→high、high→high、xhigh→max、max→max。不存在"关闭思考"。
 - 思考回放：带工具调用的 assistant 消息回放时携带模型返回的真实 `reasoning_content`；缺失时补单个空格，不伪造内容。
-- 缓存与连接复用：命中数在 `usage.prompt_tokens_details.cached_tokens`。`lyrabot_llm::build` 按 `ProviderConfig` 缓存复用 `Provider` 实例及其底层 HTTP/TLS 连接池（`/reload` 配置变更后自动重建）；内核按会话携带稳定的 `prompt_cache_key`（`lyrabot-s-<session>`），每次模型请求完成时记录 `prompt_tokens`、`cached_tokens`、命中率与距该会话上次请求的间隔 `idle_s`。不把五小时额度窗口当缓存时间。
+- 缓存与连接复用：命中数在 `usage.prompt_tokens_details.cached_tokens`。`lyrabot_llm::build` 按 `ProviderConfig` 缓存复用 `Provider` 实例及其底层 HTTP/TLS 连接池（`/reload` 配置变更后自动重建）；内核按会话携带稳定的 `prompt_cache_key`（`lyrabot-s-<session>`），每次模型请求完成时记录 `prompt_tokens`、`cached_tokens`、命中率、`completion_tokens`、`reasoning_tokens`、归一化后的 `finish_reason`（有工具调用归 `tool_calls`，无结束原因仅 `[DONE]` 归 `stop`）与距该会话上次请求的间隔 `idle_s`。不把五小时额度窗口当缓存时间。
 - 自检：`lyrabot --check` 核对配置里的模型 ID 是否出现在 `/models` 列表中，并对实际要用的模型（主对话、学习、看视频、后台默认与专员指定的模型）各发一次 `max_tokens = 1` 的请求：被拒时自检失败并列出模型，额度用尽只提示无法验证（2026-12-09 起；列表里有不等于当前套餐有权使用）；`/models` 返回的 `context_length`、模态与 effort 可选值是人工核对后写进配置的，自检不逐项比对。
 - 模态：目录中现有模型（`kimi-for-coding`、`kimi-for-coding-highspeed`、`k3.1-pro` 系列）都支持文字、图片与视频输入；已下架的 `k3-256k` 曾只有文字与图片。视频以 `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,…"}}` 发送，服务器实测通过（2 秒测试视频 566 输入 token）。
 - 媒体编码按目标模型在模型目录中的 `vision` / `video` 能力处理：本地 `file://` 图片（≤10 MB）与视频（≤20 MB）在请求时才转为 data URI；模型不支持视频、视频超限、或请求设了 `strip_video` 时不发画面，改为一句提示“需要了解内容时用 watch_video 查看 <路径>”（见 `06-tools-plugins.md` 第 2 节；非本地来源如远程地址、data URI 代看工具读不了，只提示无法查看，不把原文写进提示）。流式响应中途的 `error` 事件同样按正文识别额度用尽（`QuotaExhausted`）。主对话角色在 watch_video 已注册且当前配置的 `video_model` 可用时固定 `strip_video = true`，主模型换成支持视频的模型也不会直接收视频；后台执行者按模型能力处理。
@@ -48,6 +48,7 @@ run_turn(session, input):
 - 输入延迟落库：本轮输入及轮中到达的插话/追问，只在模型给出回应时与回应一起写入会话树；若在此之前被取消（包括压缩被打断），原样经 `TurnOutcome::unconsumed` 交回。主对话角色据此把被打断的输入排回缓冲最前面与新消息合并（`/stop` 则丢弃）；执行者直接落库以保留任务记录。出错时输入照常落库，`TurnOutcome.inputs_saved` 标明输入是否已落库。
 - 工具循环防护：同一批调用签名连续重复即停止；单轮工具调用预算（配置 `agent.max_tool_calls`）在执行前检查，超出的调用补“未执行”结果并报告。
 - 工具观测日志：每次工具调用结束时，失败记 `WARN`（含工具名、耗时 ms 与单行脱敏截断的错误摘要），成功但耗时 ≥30 秒记 `INFO`。
+- 空回复防护：模型返回既无正文也无工具调用的结果（如思考陷入复读后直接结束）时，不将空助手消息（含废思考）落库污染历史，记 `WARN`（`模型返回空回复`，含 `finish_reason`、`reasoning_chars`、`reasoning_tokens`）；按当前输入批次判断——若本批次尚无任何可交付内容（非空正文、媒体或表情包），内核自动重试一次（收到有效回复或工具调用后复位重试状态），连续为空则保留用户输入并以 `StopReason::Error` 收尾。主对话运行时在出错且输入已落库确认时，仍会随错误提示投递已确认后台汇报的附件（无通道时落发件箱持久化）；对全空的 `StopReason::Done` 另设兜底告警与提示，避免消息无声消失。
 - 错误：模型错误以 `StopReason::Error` 连同错误交回（输入已落库）；只有存储等内部错误以 `Err` 返回。
 
 ### 2.2 工具接口

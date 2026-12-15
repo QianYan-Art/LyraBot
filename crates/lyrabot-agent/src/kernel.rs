@@ -82,6 +82,13 @@ const COMPACT_RETRY_GROWTH: f64 = 1.1;
 const SLOW_TOOL_MS: u64 = 30_000;
 /// 失败日志里错误摘要的最大字符数。
 const ERROR_DIGEST_CHARS: usize = 200;
+/// 连续空回复触发 `StopReason::Error` 时的统一错误前缀（单一定义，供编排层识别）。
+const EMPTY_REPLY_ERROR_PREFIX: &str = "模型连续返回空回复";
+
+/// 判断模型错误是否由内核的“连续空回复防护”产生（而非网络、认证、额度等上游错误）。
+pub fn is_empty_reply_error(err: &LlmError) -> bool {
+    err.kind == ErrorKind::Unknown && err.message.starts_with(EMPTY_REPLY_ERROR_PREFIX)
+}
 
 /// 工具调用结束的结构化日志：失败记 warn（附脱敏截断的错误摘要），成功但慢记 info。
 fn log_tool_end(name: &str, out: &ToolOutput, ms: u64) {
@@ -310,6 +317,8 @@ impl Kernel {
         let mut total_calls = 0u32;
         let mut last_sig: Option<String> = None;
         let mut repeats = 0u32;
+        let mut empty_retried = false;
+        let mut batch_has_output = false;
         let mut last_prompt_tokens = 0u64;
         // 固定前缀每次请求都带上：只数历史消息会低估上下文（长人格卡尤其明显）
         let fixed_est = spec.fixed_tokens();
@@ -331,7 +340,8 @@ impl Kernel {
                 match result {
                     Ok(CompactOutcome::Summarized | CompactOutcome::Folded) => {
                         ctx = self.context(session).await?;
-                        // 不再取 last_prompt_tokens：它是压缩前那次请求的用量，取大会让任务风格在压缩成功后仍判为超窗而停止
+                        // 清零压缩前那次请求的用量，避免后续若遇空回复重试再次取回旧高值触发无效压缩或误报超窗
+                        last_prompt_tokens = 0;
                         est = context::estimate_messages(&ctx) + fixed_est + pending_est;
                     }
                     Ok(outcome) => {
@@ -391,31 +401,75 @@ impl Kernel {
                 cached_tokens = u.cached_tokens,
                 hit_pct = %format!("{hit_pct}%"),
                 completion_tokens = u.completion_tokens,
+                reasoning_tokens = u.reasoning_tokens,
+                finish_reason = %completion.finish,
                 idle_s,
                 "模型请求完成"
             );
             usage.add(&completion.usage);
-            last_prompt_tokens = completion.usage.prompt_tokens + completion.usage.completion_tokens;
             self.emit(AgentEvent::Usage { session, usage: completion.usage });
             let assistant = completion.message;
+            let text = assistant.text();
+            // 模型仅产出思考或全空（无正文且无工具调用）：不把废思考落库污染历史；
+            // 当前输入批次尚无任何可交付产出时自动重试一次，连续为空则以错误收尾，避免无声吞消息。
+            if assistant.tool_calls.is_empty() && text.trim().is_empty() {
+                if cancel.is_cancelled() {
+                    break StopReason::Cancelled;
+                }
+                let retrying = !batch_has_output && !empty_retried;
+                tracing::warn!(
+                    session,
+                    model = %spec.model,
+                    finish_reason = %completion.finish,
+                    reasoning_chars = assistant.reasoning.as_deref().map_or(0, |r| r.chars().count()),
+                    reasoning_tokens = u.reasoning_tokens,
+                    retrying,
+                    "模型返回空回复"
+                );
+                if retrying {
+                    empty_retried = true;
+                    continue;
+                }
+                for m in unpersisted.drain(..) {
+                    self.persist(session, &m).await?;
+                }
+                inputs_saved = true;
+                if !batch_has_output {
+                    error = Some(LlmError::new(
+                        ErrorKind::Unknown,
+                        format!("{EMPTY_REPLY_ERROR_PREFIX}（finish_reason={}）", completion.finish),
+                    ));
+                    break StopReason::Error;
+                }
+                let more = queues.take_all();
+                if more.is_empty() {
+                    break StopReason::Done;
+                }
+                unpersisted.extend(more);
+                batch_has_output = false;
+                empty_retried = false;
+                continue;
+            }
+            empty_retried = false;
+            last_prompt_tokens = completion.usage.prompt_tokens + completion.usage.completion_tokens;
             for m in unpersisted.drain(..) {
                 self.persist(session, &m).await?;
             }
             inputs_saved = true;
             self.persist(session, &assistant).await?;
-            let text = assistant.text();
-            if !text.is_empty() {
+            if !text.trim().is_empty() {
                 last_text = text;
+                batch_has_output = true;
             }
 
             if assistant.tool_calls.is_empty() {
                 // 工具阶段之后才到达的插话没有机会被注入，转为追问一并处理
-                let mut more = Queues::drain(&queues.steer);
-                more.extend(Queues::drain(&queues.follow_up));
+                let more = queues.take_all();
                 if more.is_empty() {
                     break StopReason::Done;
                 }
                 unpersisted.extend(more);
+                batch_has_output = false;
                 continue;
             }
 
@@ -431,6 +485,9 @@ impl Kernel {
             let mut results = self.exec_tools(spec, session, &assistant.tool_calls[..run_n], &cancel).await;
             results.extend((run_n..assistant.tool_calls.len()).map(|_| ToolOutput::err("未执行：超过本轮工具调用上限")));
             for (call, out) in assistant.tool_calls.iter().zip(results) {
+                if !out.media.is_empty() || out.sticker.is_some() {
+                    batch_has_output = true;
+                }
                 media.extend(out.media);
                 sticker = out.sticker.or(sticker);
                 self.persist(session, &Message::tool_result(&call.id, out.text, out.is_error)).await?;
@@ -442,7 +499,11 @@ impl Kernel {
                 tracing::warn!(session, repeats, total_calls, "触发工具循环防护");
                 break StopReason::LoopGuard;
             }
-            unpersisted.extend(Queues::drain(&queues.steer));
+            let steered = Queues::drain(&queues.steer);
+            if !steered.is_empty() {
+                unpersisted.extend(steered);
+                batch_has_output = false;
+            }
         };
 
         let end_text = error.as_ref().map_or_else(|| last_text.clone(), ToString::to_string);

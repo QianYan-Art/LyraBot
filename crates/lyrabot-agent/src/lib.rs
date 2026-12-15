@@ -4,5 +4,8 @@ pub mod context;
 mod kernel;
 mod tool;
 
-pub use kernel::{AgentError, CompactOutcome, CompactPolicy, CompactStyle, Kernel, KernelConfig, Queues, Result, TurnOutcome, TurnSpec, wire_messages};
+pub use kernel::{
+    AgentError, CompactOutcome, CompactPolicy, CompactStyle, Kernel, KernelConfig, Queues, Result, TurnOutcome, TurnSpec,
+    is_empty_reply_error, wire_messages,
+};
 pub use tool::{Concurrency, Tool, ToolCtx, ToolOutput, ToolRegistry, Toolset};

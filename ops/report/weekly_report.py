@@ -26,6 +26,8 @@ from pathlib import Path
 MEMORY_FILE_LIMIT = 2000
 KEEP_REPORTS = 26  # 约半年
 KEEP_SNAPSHOTS = 20
+SLOW_TOOL_MS = 30_000
+MAX_U64 = (1 << 64) - 1
 UNITS = ("lyrabot", "lyrabot-douyin")
 
 LINE_RE = re.compile(r"^(\S+)\s+(TRACE|DEBUG|INFO|WARN|ERROR)\s+(.*)$")
@@ -39,6 +41,23 @@ SEP_RE = re.compile(r"^[ \t]*§[ \t]*\r?$", re.M)
 def message_of(rest: str) -> str:
     """tracing 行的消息部分：字段（`key=value`）之前的文字。"""
     return re.split(r"\s+[a-z_]+=", rest, maxsplit=1)[0].strip()
+
+
+def fixed_fields(rest: str) -> dict[str, str]:
+    """提取固定结构化字段，截断 `error=` 后的自由文本并优先保留首个同名键，避免工具错误输出污染字段。"""
+    head = re.split(r"\s+error=", rest, maxsplit=1)[0]
+    fields: dict[str, str] = {}
+    for k, v in FIELD_RE.findall(head):
+        fields.setdefault(k, v.strip('"'))
+    return fields
+
+
+def safe_int(val: str | None) -> int | None:
+    """只接受 ASCII 非负整数且不超过 u64 上限，避免 Unicode 数字或超长数字导致解析或渲染崩溃。"""
+    if val is None or not val.isascii() or not val.isdigit() or len(val) > 20:
+        return None
+    n = int(val)
+    return n if n <= MAX_U64 else None
 
 
 def quota_source(msg: str) -> str:
@@ -60,21 +79,32 @@ def parse_log(lines: list[str]) -> dict:
     errors: collections.Counter = collections.Counter()
     tasks: collections.Counter = collections.Counter()
     events: collections.Counter = collections.Counter()
+    tool_failures: collections.Counter = collections.Counter()
+    tool_slow: dict[str, list[int]] = {}
     for line in lines:
         m = LINE_RE.match(line.strip())
         if not m:
             continue
         ts, level, rest = m.groups()
         msg = message_of(rest)
-        # 字符串字段被 tracing 以 Debug 形式加了引号（status="已完成"）
-        fields = {k: v.strip('"') for k, v in FIELD_RE.findall(rest)}
-        if "QuotaExhausted" in rest or "额度用尽" in msg:
+        fields = fixed_fields(rest)
+        # 工具错误摘要可能原样引用日志里的 QuotaExhausted，不应误算为本轮模型额度用尽
+        if msg != "工具调用失败" and ("QuotaExhausted" in rest or "额度用尽" in msg):
             quota.append((ts, quota_source(msg)))
             continue
         if msg == "后台任务结束":
             tasks[fields.get("status", "?")] += 1
         elif msg in ("定时任务触发", "收到停止信号，正在退出"):
             events[msg] += 1
+        elif msg == "工具调用失败" and "tool" in fields:
+            tool_failures[fields["tool"]] += 1
+        elif msg == "工具调用较慢" and "tool" in fields:
+            ms = safe_int(fields.get("ms"))
+            if ms is not None and ms >= SLOW_TOOL_MS:
+                row_s = tool_slow.setdefault(fields["tool"], [0, 0])
+                row_s[0] += 1
+                if ms > row_s[1]:
+                    row_s[1] = ms
         if msg == "模型请求完成" and "model" in fields:
             row = models[fields["model"]]
         elif msg == "缓存保活完成":
@@ -83,13 +113,23 @@ def parse_log(lines: list[str]) -> dict:
             row = None
         if row is not None:
             row[0] += 1
-            row[1] += int(fields.get("prompt_tokens", 0) or 0)
-            row[2] += int(fields.get("cached_tokens", 0) or 0)
+            row[1] += safe_int(fields.get("prompt_tokens")) or 0
+            row[2] += safe_int(fields.get("cached_tokens")) or 0
         if level == "WARN":
             warns[msg] += 1
         elif level == "ERROR":
             errors[msg] += 1
-    return {"models": dict(models), "keepalive": keepalive, "quota": quota, "warns": warns, "errors": errors, "tasks": tasks, "events": events}
+    return {
+        "models": dict(models),
+        "keepalive": keepalive,
+        "quota": quota,
+        "warns": warns,
+        "errors": errors,
+        "tasks": tasks,
+        "events": events,
+        "tool_failures": tool_failures,
+        "tool_slow": tool_slow,
+    }
 
 
 def audit_failed(rec: dict) -> bool:
@@ -272,15 +312,26 @@ def render(r: dict) -> str:
                 out.append(f"| {level} | {k[:60]} | {v} | {'是' if k in r['new_types'] else ''} |")
     out.append("")
 
-    out += ["## 4. 工具调用（审计日志）", ""]
+    out += ["## 4. 工具调用", ""]
     audit = r["audit"]
     if isinstance(audit, str):
         out.append(audit)
     elif not audit:
-        out.append("本期没有记录。")
+        out.append("审计日志本期没有记录。")
     else:
-        out += ["| 工具 | 调用 | 失败 |", "|---|---|---|"]
+        out += ["| 工具（审计日志） | 调用 | 失败 |", "|---|---|---|"]
         out += [f"| {t} | {n} | {f} |" for t, (n, f) in sorted(audit.items(), key=lambda kv: -kv[1][0])]
+    if not isinstance(log, str):
+        tf = log.get("tool_failures")
+        ts = log.get("tool_slow")
+        if tf or ts:
+            out.append("")
+        if tf:
+            items = "、".join(f"{t} {n} 次" for t, n in tf.most_common())
+            out.append(f"- 已执行工具失败（内核日志）：{items}")
+        if ts:
+            items = "、".join(f"{t} {n} 次（最长 {(ms + 500) // 1000}s）" for t, (n, ms) in sorted(ts.items(), key=lambda kv: (-kv[1][1], -kv[1][0])))
+            out.append(f"- 成功慢调用（≥30s）：{items}")
     out.append("")
 
     db = r["db"]
@@ -349,6 +400,10 @@ def hints(r: dict) -> list[str]:
         for tool, (n, f) in r["audit"].items():
             if n >= 5 and f * 5 > n:
                 h.append(f"工具 {tool} 失败率偏高：{f}/{n}")
+    if not isinstance(r["log"], str):
+        frequent = [f"{t} {n} 次" for t, n in r["log"]["tool_failures"].most_common() if n >= 3]
+        if frequent:
+            h.append("工具失败偏多：" + "、".join(frequent))
     if not isinstance(r["db"], str) and r["db"]["outbox"]:
         h.append(f"发件箱还有 {r['db']['outbox']} 条未送达")
     if not isinstance(r["memory"], str):

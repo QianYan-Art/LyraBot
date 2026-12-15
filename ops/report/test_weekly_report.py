@@ -66,6 +66,39 @@ class ParseTests(unittest.TestCase):
         lines = [json.dumps(r) for r in recs] + ["{坏行"]
         self.assertEqual(wr.parse_audit(lines, 10, 50), {"shell": [3, 2], "mail": [2, 1]})
 
+    def test_kernel_tool_failures_slow_calls_and_empty_reply_are_tracked(self):
+        extra = [
+            '2026-12-15T05:18:34.843Z  INFO 工具调用较慢 tool="blog_sync" ms=392286',
+            '2026-12-15T06:00:00.000Z  INFO 工具调用较慢 tool="blog_sync" ms=45000',
+            '2026-12-15T09:55:05.684Z  WARN 工具调用失败 tool="web_search" ms=120 error=HTTP 502',
+            '2026-12-15T09:56:00.000Z  WARN 工具调用失败 tool="web_search" ms=150 error=HTTP 502',
+            '2026-12-15T09:57:00.000Z  WARN 工具调用失败 tool="web_search" ms=140 error=HTTP 502',
+            '2026-12-15T09:05:40.590Z  WARN 模型返回空回复 session=96 model=kimi-for-coding finish_reason=stop reasoning_chars=5682 retrying=true',
+        ]
+        p = wr.parse_log(extra)
+        self.assertEqual(dict(p["tool_failures"]), {"web_search": 3})
+        self.assertEqual(p["tool_slow"], {"blog_sync": [2, 392286]})
+        self.assertEqual(p["warns"]["模型返回空回复"], 1)
+        self.assertEqual(p["warns"]["工具调用失败"], 3)
+
+    def test_error_digest_and_malformed_numbers_do_not_corrupt_report(self):
+        tricky = [
+            # error= 后的自由文本包含伪造的 tool= 和 QuotaExhausted，不能覆盖真实 tool 或误算额度用尽
+            '2026-12-15T10:00:00.000Z  WARN 工具调用失败 tool="shell" ms=20 error=grep 命中 tool=mail QuotaExhausted',
+            # 异常耗时（非数字、Unicode 上标数字、超长整数、低于阈值）均不得崩溃或误计慢调用
+            '2026-12-15T10:01:00.000Z  INFO 工具调用较慢 tool="blog_sync" ms=unknown',
+            '2026-12-15T10:01:10.000Z  INFO 工具调用较慢 tool="blog_sync" ms=²',
+            f'2026-12-15T10:01:20.000Z  INFO 工具调用较慢 tool="blog_sync" ms={"9" * 350}',
+            f'2026-12-15T10:01:30.000Z  INFO 工具调用较慢 tool="blog_sync" ms={"9" * 5000}',
+            '2026-12-15T10:02:00.000Z  INFO 工具调用较慢 tool="blog_sync" ms=5000',
+            '2026-12-15T10:03:00.000Z  INFO 模型请求完成 session=1 model=kimi prompt_tokens=bad cached_tokens=10',
+        ]
+        p = wr.parse_log(tricky)
+        self.assertEqual(dict(p["tool_failures"]), {"shell": 1})
+        self.assertEqual(p["quota"], [])
+        self.assertEqual(p["tool_slow"], {})
+        self.assertEqual(p["models"], {"kimi": [1, 0, 10]})
+
     def test_memory_change_source(self):
         prev = {"user.md": wr.sha("甲"), "memory.md": wr.sha("乙"), "ops.md": wr.sha("丙")}
         files = {"user.md": "甲二", "memory.md": "乙二\n", "ops.md": "丙", "creator.md": "丁"}
@@ -162,6 +195,21 @@ class EndToEndTests(unittest.TestCase):
         names = sorted(p.name for p in d.iterdir())
         self.assertEqual(len(names), wr.KEEP_REPORTS)
         self.assertNotIn("2020-01-01.md", names)
+
+    def test_report_renders_tool_failures_slow_calls_and_hints(self):
+        logs = LOG + [
+            '2026-12-15T05:18:34.843Z  INFO 工具调用较慢 tool="blog_sync" ms=392286',
+            f'2026-12-15T05:19:00.000Z  INFO 工具调用较慢 tool="blog_sync" ms={"9" * 350}',
+            '2026-12-15T05:19:10.000Z  INFO 工具调用较慢 tool="blog_sync" ms=²',
+            '2026-12-15T09:55:05.684Z  WARN 工具调用失败 tool="grok_search" ms=120 error=timeout',
+            '2026-12-15T09:56:05.684Z  WARN 工具调用失败 tool="grok_search" ms=130 error=timeout',
+            '2026-12-15T09:57:05.684Z  WARN 工具调用失败 tool="grok_search" ms=140 error=timeout',
+        ]
+        with mock.patch.object(wr, "read_journal", return_value=logs):
+            report = self.run_report()
+        self.assertIn("已执行工具失败（内核日志）：grok_search 3 次", report)
+        self.assertIn("成功慢调用（≥30s）：blog_sync 1 次（最长 392s）", report)
+        self.assertIn("工具失败偏多：grok_search 3 次", report)
 
 
 if __name__ == "__main__":

@@ -513,8 +513,16 @@ impl Runtime {
                     }
                     st.relay_media.extend(relay_media);
                 }
-                // 出错的一轮不投递回复，后台媒体留给下一轮
-                Ok(o) if o.reason == StopReason::Error => st.relay_media.extend(relay_media),
+                // 出错的一轮不投递本轮未完成的工具产物；但若输入（含后台汇报）已落库并确认信箱，
+                // 仅将待转交的后台附件随错误提示投递（无通道时进发件箱持久化），避免信箱已删而附件滞留内存。
+                Ok(o) if o.reason == StopReason::Error => {
+                    if o.inputs_saved {
+                        o.media = relay_media;
+                    } else {
+                        o.media.clear();
+                        st.relay_media.extend(relay_media);
+                    }
+                }
                 Ok(o) => o.media.extend(relay_media),
                 Err(_) => st.relay_media.extend(relay_media),
             }
@@ -565,7 +573,7 @@ impl Runtime {
                 if streaming {
                     platform.stream_end().await;
                 }
-                let _ = platform.send(Outbound::text(friendly_error(&e))).await;
+                self.send_notice(platform, friendly_error(&e), "错误提示发送失败").await;
                 return;
             }
         };
@@ -575,7 +583,7 @@ impl Runtime {
         match o.reason {
             StopReason::Cancelled => return, // 被打断或 /stop：不投递半成品
             StopReason::LoopGuard => {
-                let _ = platform.send(Outbound::text("（工具调用陷入重复，已停下）")).await;
+                self.send_notice(platform, "（工具调用陷入重复，已停下）", "循环防护提示发送失败").await;
             }
             StopReason::Error => {
                 // 额度用尽是套餐档位下的预期情况，只作记录，不算告警（周报单独统计，见 docs/08 第 5 节）
@@ -584,12 +592,21 @@ impl Runtime {
                 } else {
                     tracing::error!(error = ?o.error, "主对话本轮模型请求失败");
                 }
-                let _ = platform.send(Outbound::text(friendly(o.error.as_ref().map(|e| e.kind)))).await;
-                return;
+                self.send_notice(platform, friendly(o.error.as_ref().map(|e| e.kind)), "错误提示发送失败").await;
+                // 若本轮已确认带附件的后台汇报，继续投递附件（无通道时落发件箱），不发未完成的正文与表情包
+                if o.media.is_empty() {
+                    return;
+                }
             }
-            StopReason::Done => {}
+            StopReason::Done => {
+                if o.text.trim().is_empty() && o.media.is_empty() && o.sticker.is_none() {
+                    tracing::warn!("主对话完成但无任何可发送内容");
+                    self.send_notice(platform, "（刚才没能生成有效回复，请再说一次。）", "空回复兜底发送失败").await;
+                    return;
+                }
+            }
         }
-        if !streaming {
+        if !streaming && o.reason != StopReason::Error {
             let segs = pacer::segments(&o.text, self.pacer_cfg().max_segments);
             for (i, seg) in segs.iter().enumerate() {
                 if i > 0 {
@@ -611,7 +628,8 @@ impl Runtime {
                 }
             }
         }
-        if o.media.is_empty() && o.sticker.is_none() {
+        let sticker = if o.reason == StopReason::Error { None } else { o.sticker };
+        if o.media.is_empty() && sticker.is_none() {
             return;
         }
         tokio::select! {
@@ -620,12 +638,23 @@ impl Runtime {
         }
         // 媒体逐个上传可能较久：/stop 时放弃尚未发出的部分（已发出的保留）；表情包排在媒体之后
         tokio::select! {
-            r = platform.send(Outbound { text: String::new(), media: o.media, sticker: o.sticker }) => {
-                if matches!(r, Ok(Delivery::Deferred)) {
-                    self.mark_undelivered();
+            r = platform.send(Outbound { text: String::new(), media: o.media, sticker }) => {
+                match r {
+                    Ok(Delivery::Sent) => {}
+                    Ok(Delivery::Deferred) => self.mark_undelivered(),
+                    Err(e) => tracing::warn!(?e, "媒体发送失败"),
                 }
             }
             _ = stop.cancelled() => {}
+        }
+    }
+
+    /// 统一发送系统提示/错误提示，确保暂存（Deferred）与失败都能被记录。
+    async fn send_notice(&self, platform: &Arc<dyn Platform>, text: impl Into<String>, label: &str) {
+        match platform.send(Outbound::text(text)).await {
+            Ok(Delivery::Sent) => {}
+            Ok(Delivery::Deferred) => self.mark_undelivered(),
+            Err(e) => tracing::warn!(?e, "{label}"),
         }
     }
 
@@ -914,6 +943,124 @@ mod tests {
         assert!(rt.check().await.is_ok(), "额度用尽不阻止部署");
         llm.set_reply("ok");
         assert!(rt.check().await.is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    struct CapturePlatform {
+        sent: std::sync::Mutex<Vec<lyrabot_platform::Outbound>>,
+        deliveries: std::sync::Mutex<std::collections::VecDeque<lyrabot_platform::Delivery>>,
+    }
+
+    impl CapturePlatform {
+        fn new(deliveries: impl IntoIterator<Item = lyrabot_platform::Delivery>) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self { sent: Default::default(), deliveries: std::sync::Mutex::new(deliveries.into_iter().collect()) })
+        }
+    }
+
+    impl lyrabot_platform::Platform for CapturePlatform {
+        fn id(&self) -> lyrabot_platform::PlatformId {
+            lyrabot_platform::PlatformId::Qq
+        }
+        fn caps(&self) -> lyrabot_platform::PlatformCaps {
+            lyrabot_platform::PlatformCaps { streaming: false }
+        }
+        fn run<'life0, 'async_trait>(
+            &'life0 self,
+            _inbox: tokio::sync::mpsc::Sender<lyrabot_platform::Inbound>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+        fn send<'life0, 'async_trait>(
+            &'life0 self,
+            out: lyrabot_platform::Outbound,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = lyrabot_platform::SendResult> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.sent.lock().unwrap().push(out);
+                Ok(self.deliveries.lock().unwrap().pop_front().unwrap_or(lyrabot_platform::Delivery::Sent))
+            })
+        }
+    }
+
+    /// 模型连续返回空正文或出现空 Done 时，运行时必须给用户明确提示而不是静默无声。
+    #[tokio::test]
+    async fn empty_reply_notifies_user_instead_of_dropping_silently() {
+        let llm = FakeLlm::start(200);
+        llm.set_reply("");
+        let (rt, dir) = test_runtime(&llm.base, "empty-reply").await;
+        let plat = CapturePlatform::new([]);
+        let _ = rt.platform.set(plat.clone());
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        let out = rt.run_persona_turn(vec![Message::user("考考你")], stop.clone()).await;
+        rt.deliver(out, &stop).await;
+        let sent: Vec<_> = plat.sent.lock().unwrap().drain(..).collect();
+        assert_eq!(sent.len(), 1, "连续空回复必须向用户发一条明确提示");
+        assert!(sent[0].text.contains("没能回复"), "{sent:?}");
+        assert_eq!(llm.bodies.lock().unwrap().len(), 2, "内核应对空回复重试一次后收尾");
+
+        // 兜底检查：即便出现全空 Done，运行时也不得静默返回
+        let empty_done = lyrabot_agent::TurnOutcome {
+            reason: lyrabot_core::StopReason::Done,
+            text: String::new(),
+            usage: Default::default(),
+            media: Vec::new(),
+            sticker: None,
+            unconsumed: Vec::new(),
+            inputs_saved: true,
+            error: None,
+        };
+        rt.deliver(Ok(empty_done), &stop).await;
+        let fallback = plat.sent.lock().unwrap().clone();
+        assert_eq!(fallback.len(), 1, "全空 Done 也必须触发兜底提示");
+        assert!(fallback[0].text.contains("有效回复"), "{fallback:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 出错轮次（Error + inputs_saved）只投递已确认后台汇报的附件，绝不夹带主对话未完成工具媒体或表情包；
+    /// 且错误提示或附件任意一路返回 Deferred 都必须记录 undelivered_since。
+    #[tokio::test]
+    async fn finish_turn_delivers_only_relay_media_and_marks_undelivered_independently() {
+        use lyrabot_platform::Delivery::{Deferred, Sent};
+        let llm = FakeLlm::start(200);
+        let (rt, dir) = test_runtime(&llm.base, "relay-media-err").await;
+        // 第一次：错误提示 Deferred、媒体 Sent；第二次：错误提示 Sent、媒体 Deferred
+        let plat = CapturePlatform::new([Deferred, Sent, Sent, Deferred]);
+        let _ = rt.platform.set(plat.clone());
+        let relay = vec![std::path::PathBuf::from("report.png")];
+        let mk_outcome = || lyrabot_agent::TurnOutcome {
+            reason: lyrabot_core::StopReason::Error,
+            text: String::new(),
+            usage: Default::default(),
+            media: vec![std::path::PathBuf::from("tool_draft.png")],
+            sticker: Some(std::path::PathBuf::from("ignore.gif")),
+            unconsumed: Vec::new(),
+            inputs_saved: true,
+            error: Some(lyrabot_llm::LlmError::new(lyrabot_llm::ErrorKind::Unknown, "模型连续返回空回复")),
+        };
+        let sid = rt.state().session;
+
+        // 场景 A：提示 Deferred + 媒体 Sent
+        rt.clone().finish_turn(Ok(mk_outcome()), relay.clone(), sid, 0).await;
+        assert!(rt.state().relay_media.is_empty(), "已确认汇报的附件不应滞留易失内存");
+        assert!(rt.state().undelivered_since.is_some(), "错误提示 Deferred 时必须记录未送达时刻");
+        let sent: Vec<_> = plat.sent.lock().unwrap().drain(..).collect();
+        assert_eq!(sent.len(), 2, "应先后投递错误提示与后台附件");
+        assert!(sent[0].text.contains("没能回复"), "{sent:?}");
+        assert_eq!(sent[1].media, relay, "Error 分支只能投递后台附件，不能附带本轮工具媒体");
+        assert!(sent[1].sticker.is_none(), "出错轮次不附带表情包");
+
+        // 场景 B：清零未送达标记后，验证提示 Sent + 媒体 Deferred 也能独立记账
+        rt.state().undelivered_since = None;
+        rt.clone().finish_turn(Ok(mk_outcome()), relay.clone(), sid, 0).await;
+        assert!(rt.state().undelivered_since.is_some(), "媒体 Deferred 时同样必须记录未送达时刻");
         std::fs::remove_dir_all(&dir).ok();
     }
 

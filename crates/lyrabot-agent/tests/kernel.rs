@@ -584,3 +584,220 @@ async fn sticker_is_kept_apart_from_media_and_last_one_wins() {
     assert_eq!(out.media, [std::path::PathBuf::from("photo.png")], "表情包不混进普通媒体");
     assert_eq!(out.sticker, Some(std::path::PathBuf::from("cry.gif")), "一轮只发一张表情包，以最后一次为准");
 }
+
+fn reasoning_only(thought: &str) -> Message {
+    let mut m = Message::with_parts(Role::Assistant, Vec::new());
+    m.reasoning = Some(thought.into());
+    m
+}
+
+#[tokio::test]
+async fn empty_reply_retries_once_without_persisting_junk_reasoning() {
+    // 复现模型在思考里陷入复读后返回空正文：应自动重试一次，且废思考不得写进会话或带进第二次请求
+    let p = Fake::new(vec![reasoning_only("循环复读的废思考"), Message::assistant("答出来了")]);
+    let (k, spec, sid) = setup(p.clone(), vec![], 100_000).await;
+    let out = k.run_turn(&spec, sid, go(), &Queues::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!((out.reason, out.text.as_str()), (StopReason::Done, "答出来了"));
+    assert_eq!(p.reqs().len(), 2, "首次空回复应自动重试一次");
+    assert!(
+        p.reqs()[1].messages.iter().all(|m| m.reasoning.is_none()),
+        "废思考不得污染重试请求"
+    );
+    let msgs: Vec<Message> = k
+        .store()
+        .branch(sid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_value(e.payload).unwrap())
+        .collect();
+    assert_eq!(msgs.len(), 2, "库里只保留用户消息与最终正常回复");
+    assert_eq!(msgs[0].role, Role::User);
+    assert_eq!(msgs[1].text(), "答出来了");
+}
+
+#[tokio::test]
+async fn consecutive_empty_replies_fail_cleanly_and_keep_user_input() {
+    let p = Fake::new(vec![reasoning_only("第一次废思考"), reasoning_only("第二次废思考")]);
+    let (k, spec, sid) = setup(p.clone(), vec![], 100_000).await;
+    let out = k.run_turn(&spec, sid, go(), &Queues::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(out.reason, StopReason::Error);
+    assert!(out.inputs_saved, "连续空回复失败时仍需保留用户输入");
+    assert!(out.error.as_ref().is_some_and(|e| e.message.contains("空回复")), "{:?}", out.error);
+    assert_eq!(p.reqs().len(), 2, "只重试一次，不能陷入死循环");
+    let msgs: Vec<Message> = k
+        .store()
+        .branch(sid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_value(e.payload).unwrap())
+        .collect();
+    assert_eq!(msgs.len(), 1, "只保留用户消息，不落库空助手记录");
+    assert_eq!(msgs[0].role, Role::User);
+}
+
+#[tokio::test]
+async fn empty_reply_after_media_tool_keeps_media_and_drops_empty_assistant() {
+    let tool = Emits(ToolSpec { name: "emit".into(), description: "t".into(), parameters: serde_json::json!({"type":"object"}) });
+    let p = Fake::new(vec![
+        calls(vec![call("1", "emit", r#"{"path":"photo.png"}"#)]),
+        reasoning_only("收尾空思考"),
+    ]);
+    let (k, spec, sid) = setup(p.clone(), vec![Arc::new(tool)], 100_000).await;
+    let out = k.run_turn(&spec, sid, go(), &Queues::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!(out.reason, StopReason::Done);
+    assert_eq!(out.media, [std::path::PathBuf::from("photo.png")]);
+    assert_eq!(p.reqs().len(), 2, "前面已有可交付媒体时不再额外重试");
+    let msgs: Vec<Message> = k
+        .store()
+        .branch(sid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_value(e.payload).unwrap())
+        .collect();
+    assert!(msgs.iter().all(|m| m.reasoning.as_deref() != Some("收尾空思考")), "空收尾思考不落库");
+}
+
+#[tokio::test]
+async fn follow_up_empty_reply_still_retries_after_previous_answer() {
+    // 第一批输入正常回答后，追问遇到空思考仍必须重试，不能被上一条正文掩盖
+    let p = Fake::new(vec![
+        Message::assistant("第一答"),
+        reasoning_only("追问空思考"),
+        Message::assistant("追问已答"),
+    ]);
+    let (k, spec, sid) = setup(p.clone(), vec![], 100_000).await;
+    let q = Queues::default();
+    q.follow_up(Message::user("追问"));
+    let out = k.run_turn(&spec, sid, go(), &q, CancellationToken::new()).await.unwrap();
+    assert_eq!((out.reason, out.text.as_str()), (StopReason::Done, "追问已答"));
+    assert_eq!(p.reqs().len(), 3, "追问的空回复必须触发重试");
+}
+
+#[tokio::test]
+async fn whitespace_tool_text_does_not_mask_empty_reply_and_resets_retry() {
+    // 空回复 → 重试后调用工具（附带纯空白正文）→ 工具后再空回复 → 再次重试成功
+    let tool = Sleepy::new("ping", 1, Concurrency::Shared);
+    let mut call_with_ws = calls(vec![call("1", "ping", "{}")]);
+    call_with_ws.content.push(lyrabot_core::ContentPart::text(" \n\t "));
+    let p = Fake::new(vec![
+        reasoning_only("首次空思考"),
+        call_with_ws,
+        reasoning_only("工具后空思考"),
+        Message::assistant("最终答复"),
+    ]);
+    let (k, spec, sid) = setup(p.clone(), vec![Arc::new(tool)], 100_000).await;
+    let out = k.run_turn(&spec, sid, go(), &Queues::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!((out.reason, out.text.as_str()), (StopReason::Done, "最终答复"));
+    assert_eq!(p.reqs().len(), 4, "有效工具调用应复位连续空回复计数，且空白正文不得跳过重试");
+}
+
+#[tokio::test]
+async fn compaction_resets_last_prompt_tokens_before_empty_reply_retry() {
+    // 第一步工具调用把 last_prompt_tokens 推高（远超窗口），压缩成功后模型先回空思考再回正文；
+    // 重试时不能把压缩前的高 last_prompt_tokens 捡回来再次压缩或误报 ContextOverflow。
+    struct BigUsage(Mutex<Vec<(Message, u64)>>);
+    #[async_trait]
+    impl Provider for BigUsage {
+        fn id(&self) -> &str {
+            "big"
+        }
+        async fn stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<EventRx, LlmError> {
+            let (m, pt) = self.0.lock().unwrap().remove(0);
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let finish = if m.tool_calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls };
+            tx.send(Ok(StreamEvent::Completed(Completion {
+                message: m,
+                usage: Usage { prompt_tokens: pt, ..Default::default() },
+                finish,
+            })))
+            .await
+            .unwrap();
+            Ok(rx)
+        }
+        async fn list_models(&self) -> Result<Vec<RemoteModel>, LlmError> {
+            Ok(vec![])
+        }
+    }
+
+    let tool = Sleepy::new("ping", 1, Concurrency::Shared);
+    let provider = Arc::new(BigUsage(Mutex::new(vec![
+        (calls(vec![call("1", "ping", "{}")]), 900), // 推高 last_prompt_tokens，触发下一步压缩
+        (Message::assistant("紧凑摘要"), 100),       // 压缩摘要响应
+        (reasoning_only("压缩后空思考"), 100),       // 首次空回复 → 重试
+        (Message::assistant("恢复正常"), 100),       // 重试成功
+    ])));
+    let store = Store::in_memory().unwrap();
+    let sid = store.create_session(NewSession { model: "m".into(), effort: "low".into(), ..Default::default() }).await.unwrap();
+    let k = Kernel::new(store, KernelConfig { max_tool_calls: 40 });
+    for m in [Message::user("旧问题"), Message::assistant("旧回答")] {
+        k.append_messages(sid, &[m]).await.unwrap();
+    }
+    let mut reg = ToolRegistry::default();
+    reg.register(Arc::new(tool));
+    let spec = TurnSpec {
+        provider,
+        model: "m".into(),
+        effort: None,
+        context_window: 500,
+        max_output_tokens: 100,
+        system: vec!["sys".into()],
+        tools: reg.all(),
+        tail: None,
+        compaction: CompactPolicy { keep_tokens: 20, style: lyrabot_agent::CompactStyle::Task, ..Default::default() },
+        strip_video: false,
+    };
+    let out = k.run_turn(&spec, sid, go(), &Queues::default(), CancellationToken::new()).await.unwrap();
+    assert_eq!((out.reason, out.text.as_str()), (StopReason::Done, "恢复正常"));
+}
+
+#[tokio::test]
+async fn steer_during_tool_resets_batch_output_for_empty_reply() {
+    // 工具产出媒体期间用户插话，模型针对插话先回空思考再回正文：
+    // 工具阶段的插话必须重置当前批次产出标志，不得被之前的媒体掩盖掉重试。
+    struct EmitAndSteer {
+        spec: ToolSpec,
+        queues: Arc<Queues>,
+    }
+    #[async_trait]
+    impl Tool for EmitAndSteer {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+        async fn call(&self, _ctx: ToolCtx, _args: serde_json::Value) -> ToolOutput {
+            self.queues.steer(Message::user("插话：顺便总结一下"));
+            ToolOutput { text: "ok".into(), media: vec![std::path::PathBuf::from("chart.png")], ..Default::default() }
+        }
+    }
+
+    let q = Arc::new(Queues::default());
+    let tool = EmitAndSteer {
+        spec: ToolSpec { name: "emit_steer".into(), description: "t".into(), parameters: serde_json::json!({"type":"object"}) },
+        queues: q.clone(),
+    };
+    let p = Fake::new(vec![
+        calls(vec![call("1", "emit_steer", "{}")]),
+        reasoning_only("插话后空思考"),
+        Message::assistant("已按插话总结"),
+    ]);
+    let (k, spec, sid) = setup(p.clone(), vec![Arc::new(tool)], 100_000).await;
+    let out = k.run_turn(&spec, sid, go(), &q, CancellationToken::new()).await.unwrap();
+    assert_eq!((out.reason, out.text.as_str()), (StopReason::Done, "已按插话总结"));
+    assert_eq!(out.media, [std::path::PathBuf::from("chart.png")]);
+    assert!(
+        p.reqs().last().unwrap().messages.iter().any(|m| m.text() == "插话：顺便总结一下"),
+        "重试请求应携带工具期间的插话"
+    );
+    let msgs: Vec<Message> = k
+        .store()
+        .branch(sid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_value(e.payload).unwrap())
+        .collect();
+    assert!(msgs.iter().all(|m| m.reasoning.as_deref() != Some("插话后空思考")), "空思考不得落库");
+    assert_eq!(msgs.last().unwrap().text(), "已按插话总结");
+}

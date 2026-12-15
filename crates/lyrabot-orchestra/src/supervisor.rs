@@ -506,15 +506,27 @@ impl Supervisor {
         }
         .await;
 
+        let (question, notify) = {
+            let mut st = h.st();
+            (st.question.take(), st.notify)
+        };
         let (status, summary, media) = match outcome {
             Ok(o) => match o.reason {
-                StopReason::Done => (WorkerStatus::Done, clip(&o.text, SUMMARY_LIMIT), o.media),
+                StopReason::Done => (
+                    if question.is_some() { WorkerStatus::Waiting } else { WorkerStatus::Done },
+                    clip(&o.text, SUMMARY_LIMIT),
+                    o.media,
+                ),
                 StopReason::Cancelled => (WorkerStatus::Cancelled, "被要求停止，任务未完成。".to_owned(), o.media),
                 StopReason::LoopGuard => (
                     WorkerStatus::Failed,
                     format!("工具调用陷入重复被停下。最后的进展：{}", clip(&o.text, 300)),
                     o.media,
                 ),
+                // 已通过 need_decision 成功记下待拍板问题，仅收尾步模型返回空正文：保留 Waiting，不误报任务失败
+                StopReason::Error if question.is_some() && o.error.as_ref().is_some_and(lyrabot_agent::is_empty_reply_error) => {
+                    (WorkerStatus::Waiting, clip(&o.text, SUMMARY_LIMIT), o.media)
+                }
                 StopReason::Error => {
                     let why = o.error.as_ref().map(ToString::to_string).unwrap_or_default();
                     (WorkerStatus::Failed, format!("模型请求失败：{}", clip(&why, 300)), o.media)
@@ -523,11 +535,6 @@ impl Supervisor {
             Err(e) if cancel.is_cancelled() => (WorkerStatus::Cancelled, format!("已停止：{e}"), Vec::new()),
             Err(e) => (WorkerStatus::Failed, format!("执行出错：{}", clip(&e, 300)), Vec::new()),
         };
-        let (question, notify) = {
-            let mut st = h.st();
-            (st.question.take(), st.notify)
-        };
-        let status = if status == WorkerStatus::Done && question.is_some() { WorkerStatus::Waiting } else { status };
         let _ = inner.kernel.store().update_session(h.id, None, None, Some(SessionStatus::Archived)).await;
         let elapsed = started.elapsed();
         tracing::info!(id = h.id, status = status.label(), secs = elapsed.as_secs(), "后台任务结束");

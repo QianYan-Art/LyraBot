@@ -33,10 +33,17 @@ impl Provider for Fake {
         }
         let (tx, rx) = mpsc::channel(2);
         let asked = self.requests.lock().unwrap().last().is_some_and(|r| r.messages.iter().any(|m| m.role == Role::Tool));
-        let c = if last.contains("【问】") && !asked {
+        if last.contains("【问错】") && asked {
+            return Err(LlmError::new(lyrabot_llm::ErrorKind::Transient, "network down"));
+        }
+        let c = if (last.contains("【问】") || last.contains("【问空】") || last.contains("【问错】")) && !asked {
             let mut m = Message::with_parts(Role::Assistant, vec![]);
             m.tool_calls.push(ToolCall { id: "q1".into(), name: "need_decision".into(), arguments: r#"{"question":"用方案A还是B？"}"#.into() });
             Completion { message: m, usage: Usage::default(), finish: FinishReason::ToolCalls }
+        } else if last.contains("【问空】") && asked {
+            let mut m = Message::with_parts(Role::Assistant, vec![]);
+            m.reasoning = Some("提问后直接结束".into());
+            Completion { message: m, usage: Usage::default(), finish: FinishReason::Stop }
         } else {
             let text = format!("完成：{}", last.chars().take(10).collect::<String>());
             Completion { message: Message::assistant(text), usage: Usage::default(), finish: FinishReason::Stop }
@@ -309,6 +316,20 @@ async fn need_decision_is_reported_as_question() {
     e.sup.continue_worker(r.id, "用A", e.persona).await.unwrap();
     let r2 = next(&mut e.reports).await;
     assert_eq!((r2.status, r2.question), (WorkerStatus::Done, None));
+}
+
+#[tokio::test]
+async fn need_decision_with_empty_tail_stays_waiting_while_real_error_fails() {
+    let mut e = env(3, 10).await;
+    // need_decision 已成功记录问题，仅收尾步连续空回复 → 保持 Waiting，不误报任务失败
+    e.sup.delegate(req(e.persona, "部署方案【问空】", ContextMode::Fresh, Target::Worker)).await.unwrap();
+    let r = next(&mut e.reports).await;
+    assert_eq!(r.status, WorkerStatus::Waiting);
+    assert_eq!(r.question.as_deref(), Some("用方案A还是B？"));
+    // need_decision 后若遇真实上游网络错误 → 仍应如实报 Failed
+    e.sup.delegate(req(e.persona, "部署方案【问错】", ContextMode::Fresh, Target::Worker)).await.unwrap();
+    let r_err = next(&mut e.reports).await;
+    assert_eq!(r_err.status, WorkerStatus::Failed);
 }
 
 #[tokio::test]
